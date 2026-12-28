@@ -56,7 +56,6 @@ export function TemplatePreviewModal({
   open,
   onClose,
   onLoadTemplate,
-  onToast,
 }: TemplatePreviewModalProps) {
   // v2.3.1（F-14）：补对话框语义 —— App 用 [role="dialog"] 判断是否在弹窗内，
   // 缺它会让 Ctrl+Z 穿透到底层画布，静默撤销用户看不见的编辑。
@@ -109,7 +108,6 @@ export function TemplatePreviewModal({
                 onClick={() => {
                   onLoadTemplate(tpl.id);
                   onClose();
-                  onToast?.(`已载入「${tpl.name}」模板`);
                 }}
                 className="mt-3 w-full px-3 py-2 rounded-xl text-sm font-medium bg-indigo-500 text-white hover:bg-indigo-600 transition-colors"
               >

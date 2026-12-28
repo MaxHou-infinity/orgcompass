@@ -32,15 +32,8 @@ export function SubPageShell({
 }: SubPageShellProps) {
   return (
     <div className="flex flex-col h-full min-h-0" data-page={name}>
-      {/*
-        标题行**定高**：不同页面的右侧操作区按钮高度不同（有的没有操作区），
-        不定高会让「返回画布」的 y 坐标随页面差 2px（视觉回归实测 72 vs 74）。
-        三个子页面必须完全对齐 —— 这正是用户要求的"交互体验一致"。
-      */}
-      <div className="pb-3 mb-3 border-b border-slate-200 shrink-0">
-      {/* 内容行定高 36px（与操作区按钮等高）：定高之前「返回画布」的 y 会随页面差 2px
-          （没有操作区的页面行更矮）—— 三个子页面必须像素级对齐。 */}
-      <div className="flex flex-wrap items-center gap-3 h-9">
+      {/* 三页的返回按钮都从第一行开始，说明文字先换行，操作区折行时由页头撑开空间。 */}
+      <div className="flex flex-wrap items-start gap-x-3 gap-y-2 pb-3 mb-3 border-b border-slate-200 shrink-0">
         <button
           onClick={onBack}
           className="flex items-center gap-1 h-9 px-2.5 rounded-lg text-sm text-slate-600 border border-slate-200 bg-white hover:bg-slate-50 transition-colors shrink-0"
@@ -48,13 +41,12 @@ export function SubPageShell({
           <ArrowLeft className="w-4 h-4" />
           返回画布
         </button>
-        <h1 className="text-lg font-bold text-slate-900 flex items-center gap-2">
+        <h1 className="min-h-9 text-lg font-bold text-slate-900 flex items-center gap-2 break-all [&>svg]:shrink-0">
           {icon}
           {title}
         </h1>
-        {subtitle && <span className="text-xs text-slate-400">{subtitle}</span>}
-        {actions && <div className="ml-auto flex items-center gap-2 flex-wrap h-9">{actions}</div>}
-      </div>
+        {subtitle && <span className="flex items-center min-h-9 flex-1 basis-36 text-xs text-slate-600 break-words">{subtitle}</span>}
+        {actions && <div className="ml-auto flex items-center gap-2 flex-wrap min-h-9 [&_button]:whitespace-nowrap">{actions}</div>}
       </div>
       <div className={scroll ? 'flex-1 min-h-0 overflow-y-auto' : 'flex-1 min-h-0 flex flex-col'}>
         {children}

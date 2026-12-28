@@ -78,6 +78,7 @@ export function SearchModal({
 
   const pick = (m: SearchMatch) => {
     onJump(m);
+    onCloseKeepHighlight();
   };
 
   return (
@@ -107,14 +108,13 @@ export function SearchModal({
             placeholder="按姓名 / 工号 / 部门名搜索…"
             className="flex-1 text-sm outline-none bg-transparent placeholder:text-slate-400 text-slate-800"
             onKeyDown={(e) => {
-              if (e.key === 'Enter') {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 if (result.count > 0) {
                   const q = query.trim();
                   const exact = result.matches.find((m) => m.name === q || m.id === q || m.sub?.includes(q));
                   const best = exact ?? result.matches[0];
-                  onJump(best);
-                  onCloseKeepHighlight();
+                  pick(best);
                 }
               }
             }}

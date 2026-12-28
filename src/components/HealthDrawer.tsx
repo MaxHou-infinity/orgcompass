@@ -3,14 +3,14 @@ import { SuccessionPanel, type PositionPlanPatch } from './SuccessionPanel';
 import { ReportingChainsPanel } from './ReportingChainsPanel';
 import { FunctionalSpanTable, ManagementSettings } from './FunctionalManagement';
 import type { ManagementType } from '../utils/managementBenchmarks';
-import { DEFAULT_MANAGEMENT_RANGES } from '../utils/managementBenchmarks';
+import { DEFAULT_MANAGEMENT_RANGES, MANAGEMENT_TYPE_LABELS } from '../utils/managementBenchmarks';
 import { ReportingQuality } from './ReportingQuality';
 import { normalizeHealthThresholds, REPORTING_COVERAGE_WARN, REPORTING_COVERAGE_MIN } from '../utils/healthThresholds';
 
 import { useMemo, useState, Fragment } from 'react';
 import {
   Activity, Download, Building2, SlidersHorizontal, ChevronDown, ChevronRight,
-  Briefcase, AlertTriangle, Sparkles, Gauge,
+  Briefcase, AlertTriangle, Gauge,
 } from 'lucide-react';
 import { Department, Scenario } from '../types';
 import {
@@ -31,6 +31,7 @@ import {
   PositionSummary,
 } from '../utils/analytics';
 import { STATUS_STYLE, fmt, fmtCost, fmtMetric, isMetricUnconfigured } from '../utils/statusUI';
+import { useDialogFocus } from '../utils/useDialogFocus';
 import { useLevelConfigs } from '../utils/levels';
 import { SubPageShell } from './SubPageShell';
 import { OrganizationCostSummary } from './OrganizationCostSummary';
@@ -84,20 +85,18 @@ const STATUS_ORDER: Record<HealthStatus, number> = { danger: 0, warn: 1, nodata:
 
 const round1 = (n: number) => Math.round(n * 10) / 10;
 
-/** 管理幅度的可比区间按「知识型」呈现（当前组织的主要类型），与原型口径一致。 */
-function spanRange(thresholds: HealthThresholds, stage: OrganizationStage) {
-  const ranges = thresholds.managementRanges ?? DEFAULT_MANAGEMENT_RANGES;
-  return ranges[stage]?.knowledge ?? ranges.growth.knowledge;
-}
-
-/** 指标事实表的「基准区间」列文案。 */
-function baselineText(key: L2Metric['key'], thresholds: HealthThresholds, stage: OrganizationStage): string {
-  const range = spanRange(thresholds, stage);
-  switch (key) {
-    case 'span': return `${range.min}–${range.max} 人（知识型）`;
+/** 只用已判读的分类解释管理幅度，不用全员中位数代替分类基准。 */
+function baselineText(m: L2Metric, thresholds: HealthThresholds): string {
+  switch (m.key) {
+    case 'span': {
+      const groups = m.functionalSpans?.types.filter((row) => row.status !== 'nodata') ?? [];
+      return groups.map(({ type, range }) => `${MANAGEMENT_TYPE_LABELS[type]} ${range.min}–${range.max} 人`).join(' · ') || '按管理类型判读';
+    }
     case 'depth': return `≤${thresholds.chainHealthyMax ?? 4} 层`;
     case 'managerRatio': return `≤${thresholds.managerHealthyMax}%`;
-    case 'vacancy': return `≤${thresholds.vacancyHealthyMax}%`;
+    case 'vacancy': return m.overstaffing
+      ? `超编占比 >${round1(thresholds.overWarnRatio * 100)}% 预警`
+      : `0–${thresholds.vacancyHealthyMax}%`;
     case 'succession': return `≥${thresholds.successionHealthyMin ?? 70}%`;
     case 'managerPipeline': return `≥${thresholds.pipelineHealthyMin ?? 0.8} 人/岗`;
     case 'gradeInversion': return '0 对';
@@ -105,40 +104,34 @@ function baselineText(key: L2Metric['key'], thresholds: HealthThresholds, stage:
   }
 }
 
-/** 偏离方向：只陈述与当前基准的差值，不写「应该怎么办」。 */
-function deviationFor(m: L2Metric, thresholds: HealthThresholds, stage: OrganizationStage): { text: string; tone: 'flat' | 'up' | 'down' } {
-  if (m.value === null || m.status === 'nodata') return { text: '—', tone: 'flat' };
-  const range = spanRange(thresholds, stage);
+/** 有判读时解释触发原因；样本不足保留数值，不显示“区间内”。 */
+function deviationFor(m: L2Metric, thresholds: HealthThresholds): string {
+  if (m.value === null || m.status === 'nodata') return '—';
+  if (m.status === 'healthy') return m.key === 'span' ? '可判读类型均在区间内' : '区间内';
   switch (m.key) {
-    case 'span': {
-      if (m.value > range.max) return { text: `+${round1(m.value - range.max)} 人`, tone: 'up' };
-      if (m.value < range.min) return { text: `−${round1(range.min - m.value)} 人`, tone: 'down' };
-      return { text: '区间内', tone: 'flat' };
-    }
-    case 'managerRatio': {
-      const max = thresholds.managerHealthyMax;
-      return m.value > max ? { text: `+${round1(m.value - max)}pct`, tone: 'up' } : { text: '区间内', tone: 'flat' };
-    }
+    case 'span':
+      return m.functionalSpans?.types.filter((row) => row.status === m.status).map((row) => {
+        const reasons = [];
+        if (row.median !== null && row.median < row.range.min) reasons.push(`中位数 ${row.median} 人偏窄`);
+        if (row.median !== null && row.median > row.range.max) reasons.push(`中位数 ${row.median} 人偏宽`);
+        if (row.overloaded.length) reasons.push(`最宽 ${row.max} 人`);
+        return MANAGEMENT_TYPE_LABELS[row.type] + reasons.join('，');
+      }).join(' · ') || '—';
+    case 'managerRatio': return `+${round1(m.value - thresholds.managerHealthyMax)} 个百分点`;
     case 'depth': {
       const max = thresholds.chainHealthyMax ?? 4;
-      return m.value > max ? { text: `+${round1(m.value - max)} 层`, tone: 'up' } : { text: '区间内', tone: 'flat' };
+      return m.value > max ? `+${round1(m.value - max)} 层` : '单条汇报链过长';
     }
-    case 'vacancy': {
-      const max = thresholds.vacancyHealthyMax;
-      return m.value > max ? { text: `+${round1(m.value - max)}pct`, tone: 'up' } : { text: '区间内', tone: 'flat' };
-    }
+    case 'vacancy': return m.overstaffing
+      ? `超编 ${m.overstaffing.excess} 人，占实际 ${m.overstaffing.actual} 人的 ${m.overstaffing.percent}%`
+      : `+${round1(m.value - thresholds.vacancyHealthyMax)} 个百分点`;
     case 'succession': {
       const min = thresholds.successionHealthyMin ?? 70;
-      return m.value < min ? { text: `−${round1(min - m.value)}pct`, tone: 'down' } : { text: '区间内', tone: 'flat' };
+      return m.value < min ? `−${round1(min - m.value)} 个百分点` : '空缺岗位缺少近期继任人';
     }
-    case 'managerPipeline': {
-      const min = thresholds.pipelineHealthyMin ?? 0.8;
-      return m.value < min ? { text: `−${round1(min - m.value)}`, tone: 'down' } : { text: '区间内', tone: 'flat' };
-    }
-    case 'gradeInversion':
-      return m.value > 0 ? { text: `+${m.value} 对`, tone: 'up' } : { text: '区间内', tone: 'flat' };
-    default:
-      return { text: '—', tone: 'flat' };
+    case 'managerPipeline': return `−${Number(((thresholds.pipelineHealthyMin ?? 0.8) - m.value).toFixed(2))} 人/岗`;
+    case 'gradeInversion': return `+${m.value} 对`;
+    default: return '—';
   }
 }
 
@@ -176,6 +169,13 @@ function CaliberNote({ note }: { note: string }) {
       <button
         type="button"
         aria-label="指标口径说明"
+        aria-expanded={open}
+        onKeyDown={(event) => {
+          if (open && event.key === 'Escape') {
+            event.stopPropagation();
+            setOpen(false);
+          }
+        }}
         onClick={(e) => { e.stopPropagation(); setOpen((o) => !o); }}
         className="w-4 h-4 rounded-full bg-slate-200 hover:bg-slate-300 text-slate-500 grid place-items-center text-xs font-bold leading-none"
       >
@@ -201,7 +201,7 @@ function SpanCardExtra({ m, thresholds, onFocusDept }: {
   if (!b || b.count === 0) return null;
   const widest = b.distribution[0];
   const widestManager = m.functionalSpans?.managers.find((manager) => manager.key === widest?.managerKey);
-  const exceeded = m.status !== 'nodata' && (widestManager ? widestManager.status === 'danger' : b.max !== null && b.max > thresholds.spanWarnMax);
+  const exceeded = m.status !== 'nodata' && b.max !== null && b.max > (widestManager?.range.warnMax ?? thresholds.spanWarnMax);
   return (
     <div className="mt-2">
       <div className="text-xs text-slate-500 leading-snug">
@@ -233,9 +233,10 @@ function SpanCardExtra({ m, thresholds, onFocusDept }: {
             </thead>
             <tbody>
               {b.distribution.map((row) => {
-                const range = m.functionalSpans?.managers.find((manager) => manager.key === row.managerKey)?.range;
+                const manager = m.functionalSpans?.managers.find((entry) => entry.key === row.managerKey);
+                const range = manager?.range;
                 const label = m.status === 'nodata' ? '暂不判读' :
-                  row.directReports === 0 ? '无人直管'
+                  manager?.status === 'healthy' ? '适中' : row.directReports === 0 ? '无人直管'
                     : row.directReports < (range?.min ?? thresholds.spanHealthyMin) ? '偏窄'
                       : row.directReports > (range?.warnMax ?? thresholds.spanWarnMax) ? '过宽'
                         : row.directReports > (range?.max ?? thresholds.spanHealthyMax) ? '偏宽'
@@ -245,14 +246,11 @@ function SpanCardExtra({ m, thresholds, onFocusDept }: {
                     key={row.managerKey ?? row.deptId}
                     onClick={() => onFocusDept(row.deptId)}
                     className="border-b border-slate-50 last:border-0 cursor-pointer hover:bg-indigo-50/60"
-                    title="点击定位到画布"
+                    title="查看该部门健康度"
                   >
                     <td className="px-2.5 py-1.5 text-slate-600">{row.managerName && <span className="font-medium">{row.managerName} · </span>}{row.deptName}</td>
                     <td className="px-2 py-1.5 text-right tabular-nums text-slate-700">{row.directReports}</td>
-                    <td className={`px-2.5 py-1.5 text-right font-medium ${
-                      label === '暂不判读' ? 'text-slate-500' : label === '过宽' || label === '无人直管'
-                        ? 'text-red-500' : label === '偏窄' || label === '偏宽' ? 'text-amber-500' : 'text-emerald-500'
-                    }`}>
+                    <td className={`px-2.5 py-1.5 text-right font-medium ${STATUS_STYLE[m.status === 'nodata' ? 'nodata' : manager?.status ?? 'nodata'].text}`}>
                       {label}
                     </td>
                   </tr>
@@ -272,15 +270,15 @@ function DepthCardExtra({ m, onFocusDept }: { m: L2Metric; onFocusDept: (deptId:
   if (!b || b.deptCount === 0) return null;
   return (
     <div className="mt-2 text-xs text-slate-500 leading-snug">
-      <div>P50={b.p50} 层 · P90={b.p90} 层 · 最深 {b.max} 层 · {b.deptCount} 个部门</div>
+      <div>部门层级（仅参考）P50={b.p50} 层 · P90={b.p90} 层 · 最深 {b.max} 层 · {b.deptCount} 个部门</div>
       {b.deepestDeptId && (
         <button
           type="button"
           onClick={() => onFocusDept(b.deepestDeptId)}
           className="mt-1 block text-left text-indigo-500 hover:underline"
-          title="点击定位到画布"
+          title="查看该部门健康度"
         >
-          最深链：{b.deepestPath.join(' → ')}
+          最深部门路径：{b.deepestPath.join(' → ')}
         </button>
       )}
     </div>
@@ -371,6 +369,7 @@ export function HealthPage({
     onHealthThresholdsChange?.(validated);
   };
   const [baselineOpen, setBaselineOpen] = useState(false);
+  const baselineRef = useDialogFocus(baselineOpen, () => setBaselineOpen(false));
   const [expandedMetrics, setExpandedMetrics] = useState<Set<string>>(() => new Set());
   // v2.1.1：L3 部门→岗位展开（已展开的部门 id 集合）
   const [expandedPosDepts, setExpandedPosDepts] = useState<Set<string>>(() => new Set());
@@ -433,22 +432,31 @@ export function HealthPage({
   const focusedName = focusDeptId ? report.l1[0]?.name ?? '部门' : null;
   const totals = report.totals;
   const summary = report.summary;
+  const includedCount = report.l2.filter((metric) => metric.includedInOverall).length;
+  const availability = `有数值 ${report.dataCompleteness.availableMetrics}/${report.dataCompleteness.totalMetrics} 项`;
+  const judgment = `纳入总评 ${includedCount} 项，其中暂不判定 ${summary.unavailable} 项`;
+  const coveredActual = totals.totalHeadcount !== null && totals.totalGap !== null
+    ? totals.totalHeadcount - totals.totalGap : totals.totalEmployees;
+  const vacancyStatus = report.l2.find((metric) => metric.key === 'vacancy')?.status ?? 'nodata';
   const gapText = totals.totalGap === null
     ? '未配置'
     : totals.totalGap > 0 ? `+${totals.totalGap}` : totals.totalGap < 0 ? String(totals.totalGap) : '0';
   const gapNote = totals.totalGap === null
     ? '未配置编制，无法计算缺口'
     : totals.totalGap > 0 ? '空岗（待补）' : totals.totalGap < 0 ? '超编' : '满编';
-  const gapTone = totals.totalGap === null
-    ? 'text-slate-500'
-    : totals.totalGap > 0 ? 'text-amber-600' : totals.totalGap < 0 ? 'text-red-600' : 'text-emerald-600';
-  const range = spanRange(thresholds, stage);
-  const baselineSummary = `${range.min}–${range.max} 人（知识型） · 汇报链 ≤${thresholds.chainHealthyMax ?? 4} 层 · 管理者比 ≤${thresholds.managerHealthyMax}% · 空岗率 ≤${thresholds.vacancyHealthyMax}%`;
+  const gapTone = STATUS_STYLE[vacancyStatus].text;
+  const baselineSummary = `管理幅度按类型判读 · 汇报链 ≤${thresholds.chainHealthyMax ?? 4} 层 · 管理者比 ≤${thresholds.managerHealthyMax}% · 空岗率 0–${thresholds.vacancyHealthyMax}%`;
   const toggleMetric = (key: string) => setExpandedMetrics((prev) => {
     const next = new Set(prev);
     if (next.has(key)) next.delete(key); else next.add(key);
     return next;
   });
+  const collapseOnEscape = (event: React.KeyboardEvent, key: string) => {
+    if (event.key !== 'Escape' || !expandedMetrics.has(key)) return;
+    event.stopPropagation();
+    toggleMetric(key);
+    document.getElementById(`health-toggle-${key}`)?.focus();
+  };
   const issueCount = placementIssues.length + unresolvedOverflow.length;
 
   return (
@@ -497,16 +505,16 @@ export function HealthPage({
             <div className={`text-[11px] mt-0.5 ${gapTone}`}>{gapNote}</div>
           </div>
           <div className="p-4 border-r border-slate-100">
-            <div className="text-xs text-slate-500">月成本</div>
-            <div className="text-2xl font-bold text-slate-900 tabular-nums mt-0.5">{fmtCost(totals.totalCost)}</div>
-            <div className="text-[11px] text-slate-400 mt-0.5">成本缺失 {report.costBreakdown.unknownEmployees} 人</div>
+            <div className="text-xs text-slate-500">{report.costBreakdown.unknownEmployees ? '已知月成本' : '月成本'}</div>
+            <div className="text-2xl font-bold text-slate-900 tabular-nums mt-0.5">{fmt(totals.totalCost)} <span className="text-xs font-medium text-slate-600">万元/月</span></div>
+            <div className="text-xs text-slate-500 mt-0.5">成本缺失 {report.costBreakdown.unknownEmployees} 人</div>
           </div>
           <div className="p-4">
-            <div className="text-xs text-slate-500">可计算指标</div>
+            <div className="text-xs text-slate-500">有数值的指标</div>
             <div className="text-2xl font-bold text-slate-900 tabular-nums mt-0.5">
               {report.dataCompleteness.availableMetrics}<span className="text-sm text-slate-500">/{report.dataCompleteness.totalMetrics}</span>
             </div>
-            <div className="text-[11px] text-slate-400 mt-0.5">未判定 {summary.unavailable} 项</div>
+            <div className="text-xs text-slate-500 mt-0.5">{judgment}</div>
           </div>
         </section>
 
@@ -515,7 +523,7 @@ export function HealthPage({
           <div className="px-4 pt-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-bold text-slate-800">编制 vs 实际 vs 缺口</h3>
-              <span className="text-xs text-slate-500">人数与成本含下级部门 · 缺口不含在途 offer、待入职与待离职 · 无岗位的部门可直接改编制，有岗位的展开到岗位行修改</span>
+              <span className="text-xs text-slate-500">合计含下级，输入框只改直属编制。有岗位时展开修改。缺口仅按编制覆盖人数计算。金额单位为万元/月。</span>
             </div>
           </div>
           <div className="mt-3 overflow-x-auto">
@@ -523,11 +531,11 @@ export function HealthPage({
               <thead>
                 <tr className="text-xs text-slate-500 border-b border-slate-100">
                   <th className="text-left px-4 py-2 font-medium">部门</th>
-                  <th className="text-right px-2 py-2 font-medium">编制</th>
-                  <th className="text-right px-2 py-2 font-medium">实际</th>
+                  <th className="text-right px-2 py-2 font-medium">编制合计</th>
+                  <th className="text-right px-2 py-2 font-medium">实际人数</th>
                   <th className="text-right px-2 py-2 font-medium">缺口</th>
                   <th className="text-right px-2 py-2 font-medium">平均成本</th>
-                  <th className="text-right px-2 py-2 font-medium">实际成本</th>
+                  <th className="text-right px-2 py-2 font-medium">已知成本</th>
                   <th className="text-right px-4 py-2 font-medium">缺口成本</th>
                 </tr>
               </thead>
@@ -547,7 +555,7 @@ export function HealthPage({
                         <td className="px-4 py-2">
                           <div className="flex items-center gap-1.5">
                             {hasPositions ? (
-                              <button onClick={toggle} className="p-0.5 rounded text-slate-500 hover:text-indigo-600" title={isExpanded ? '收起岗位' : '展开岗位'}>
+                              <button aria-expanded={isExpanded} onClick={toggle} className="p-0.5 rounded text-slate-500 hover:text-indigo-600" title={isExpanded ? '收起岗位' : '展开岗位'}>
                                 {isExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
                               </button>
                             ) : (
@@ -562,44 +570,48 @@ export function HealthPage({
                           </div>
                         </td>
                         <td className="px-2 py-2 text-right">
-                          {hasPositions ? (
-                            <span className="text-slate-600 tabular-nums" title={r.headcountSource}>{r.headcount ?? '—'}</span>
-                          ) : (
-                            <input
-                              type="number"
-                              min="0"
-                              value={r.headcount ?? ''}
-                              title={r.headcountSource}
-                              placeholder="—"
-                              aria-label={`${r.name}编制`}
-                              onChange={(e) => {
-                                const val = e.target.value === '' ? 0 : Number(e.target.value);
-                                onUpdateHeadcount(r.deptId, Number.isFinite(val) ? val : 0);
-                              }}
-                              className="w-14 px-1.5 py-1 rounded-md border border-dashed border-slate-300 bg-slate-50/60 text-right text-sm tabular-nums hover:border-indigo-300 hover:bg-white focus-ring"
-                            />
+                          <span className="text-slate-700 tabular-nums" title={r.headcountSource}>{r.headcount ?? '—'}</span>
+                          {!hasPositions && (
+                            <label className="inline-flex items-center ml-2 gap-1 text-xs text-slate-600">
+                              直属
+                              <input
+                                type="number"
+                                min="0"
+                                value={r.directHeadcount ?? ''}
+                                title="仅修改本部门直属编制，不含下级"
+                                placeholder="—"
+                                aria-label={`${r.name}直属编制`}
+                                onChange={(e) => {
+                                  const val = e.target.value === '' ? 0 : Number(e.target.value);
+                                  onUpdateHeadcount(r.deptId, Number.isFinite(val) ? val : 0);
+                                }}
+                                className="w-14 px-1.5 py-1 rounded-md border border-dashed border-slate-300 bg-slate-50/60 text-right text-sm tabular-nums hover:border-indigo-300 hover:bg-white focus-ring"
+                              />
+                            </label>
                           )}
                         </td>
-                        <td className="px-2 py-2 text-right text-slate-700 tabular-nums">{r.actual}</td>
+                        <td className="px-2 py-2 text-right text-slate-700 tabular-nums">{r.subtreeEmployees}
+                          {r.actual !== r.subtreeEmployees && <div className="text-xs text-slate-500">覆盖 {r.actual}</div>}
+                        </td>
                         <td className="px-2 py-2 text-right tabular-nums">
                           {isHeadcountUnset(r.headcount) ? (
                             <span className="text-slate-500" title="未配置编制，无法判断空岗/超编">未配置</span>
                           ) : r.gap === null ? (
                             <span className="text-slate-500">—</span>
                           ) : (
-                            <span className={r.gap > 0 ? 'text-amber-600' : r.gap < 0 ? 'text-red-600' : 'text-emerald-600'}>
+                            <span className={STATUS_STYLE[r.status].text}>
                               {r.gap > 0 ? `+${r.gap} 空岗` : r.gap < 0 ? `${r.gap} 超编` : '满编'}
                             </span>
                           )}
                         </td>
-                        <td className="px-2 py-2 text-right text-slate-600 tabular-nums">{fmtCost(r.avgCost)}</td>
-                        <td className="px-2 py-2 text-right text-slate-600 tabular-nums">{fmtCost(r.actualCost)}</td>
+                        <td className="px-2 py-2 text-right text-slate-600 tabular-nums">{r.unknownEmployees ? '—' : fmt(r.avgCost)}</td>
+                        <td className="px-2 py-2 text-right text-slate-600 tabular-nums">{fmt(r.actualCost)}{r.unknownEmployees > 0 && <div className="text-xs text-slate-500">缺 {r.unknownEmployees} 人</div>}</td>
                         <td className="px-4 py-2 text-right tabular-nums">
                           {r.gapCost === null ? (
                             <span className="text-slate-500" title={r.gapCostBasis}>无法估算</span>
                           ) : (
                             <span title={r.gapCostBasis} className={r.gapCost > 0 ? 'text-amber-600' : r.gapCost < 0 ? 'text-red-600' : 'text-slate-500'}>
-                              {fmtCost(r.gapCost)}
+                              {fmt(r.gapCost)}
                             </span>
                           )}
                         </td>
@@ -629,19 +641,19 @@ export function HealthPage({
                           <td className="px-2 py-1.5 text-right text-slate-600 tabular-nums">{p.assignedCount}</td>
                           <td className="px-2 py-1.5 text-right tabular-nums">
                             {p.gap === null ? <span className="text-slate-500 text-xs">—</span> : (
-                              <span className={`text-xs ${p.gap > 0 ? 'text-amber-600' : p.gap < 0 ? 'text-red-600' : 'text-emerald-600'}`}>
+                              <span className={`text-xs ${STATUS_STYLE[p.status].text}`}>
                                 {p.gap > 0 ? `+${p.gap}` : p.gap < 0 ? p.gap : '满编'}
                               </span>
                             )}
                           </td>
-                          <td className="px-2 py-1.5 text-right text-slate-500 text-xs tabular-nums">{fmtCost(p.avgCost)}</td>
+                          <td className="px-2 py-1.5 text-right text-slate-500 text-xs tabular-nums">{fmt(p.avgCost)}</td>
                           <td className="px-2 py-1.5 text-right text-slate-500 text-xs">—</td>
                           <td className="px-4 py-1.5 text-right tabular-nums">
                             {p.gapCost === null ? (
                               <span className="text-slate-500 text-xs" title="找不到成本依据，缺口成本无法估算">无法估算</span>
                             ) : (
                               <span className={`text-xs ${p.gapCost > 0 ? 'text-amber-600' : p.gapCost < 0 ? 'text-red-600' : 'text-slate-500'}`}>
-                                {fmtCost(p.gapCost)}
+                                {fmt(p.gapCost)}
                               </span>
                             )}
                           </td>
@@ -657,12 +669,14 @@ export function HealthPage({
                   <td className="px-2 py-2.5 text-right font-semibold text-slate-700 tabular-nums">
                     {totals.totalHeadcount === null ? '未配置' : fmt(totals.totalHeadcount)}
                   </td>
-                  <td className="px-2 py-2.5 text-right font-semibold text-slate-700 tabular-nums">{totals.totalEmployees}</td>
+                  <td className="px-2 py-2.5 text-right font-semibold text-slate-700 tabular-nums">{totals.totalEmployees}
+                    {coveredActual !== totals.totalEmployees && <div className="text-xs text-slate-500">覆盖 {coveredActual}</div>}
+                  </td>
                   <td className="px-2 py-2.5 text-right font-semibold text-slate-700 tabular-nums">
                     {totals.totalGap === null ? '未配置' : totals.totalGap > 0 ? `+${totals.totalGap}` : totals.totalGap}
                   </td>
                   <td className="px-2 py-2.5 text-right text-slate-500">—</td>
-                  <td className="px-2 py-2.5 text-right font-semibold text-slate-700 tabular-nums">{fmtCost(totals.totalCost)}</td>
+                  <td className="px-2 py-2.5 text-right font-semibold text-slate-700 tabular-nums">{fmt(totals.totalCost)}</td>
                   <td className="px-4 py-2.5 text-right text-slate-500">—</td>
                 </tr>
               </tfoot>
@@ -683,6 +697,7 @@ export function HealthPage({
               </div>
             </div>
             <div className="mt-2 flex flex-wrap items-center gap-3 text-xs">
+              <span className="text-slate-600">纳入总评 {includedCount} 项</span>
               <StatusDot status="danger" label={`红 ${summary.red}`} />
               <StatusDot status="warn" label={`黄 ${summary.yellow}`} />
               <StatusDot status="healthy" label={`绿 ${summary.green}`} />
@@ -704,7 +719,7 @@ export function HealthPage({
               </thead>
               <tbody>
                 {sortedMetrics.map((m) => {
-                  const deviation = deviationFor(m, thresholds, stage);
+                  const deviation = deviationFor(m, report.effectiveThresholds);
                   const isExpanded = expandedMetrics.has(m.key);
                   const unconfigured = isMetricUnconfigured(m.key, report.succession);
                   return (
@@ -712,12 +727,21 @@ export function HealthPage({
                       <tr
                         className="border-b border-slate-50 hover:bg-slate-50/60 cursor-pointer"
                         onClick={() => toggleMetric(m.key)}
-                        aria-expanded={isExpanded}
+                        onKeyDown={(event) => collapseOnEscape(event, m.key)}
                       >
                         <td className="px-4 py-2.5">
                           <div className="flex items-center gap-1.5">
-                            {isExpanded ? <ChevronDown className="w-3.5 h-3.5 text-slate-400" /> : <ChevronRight className="w-3.5 h-3.5 text-slate-400" />}
-                            <span className="text-sm text-slate-800">{m.label}</span>
+                            <button
+                              id={`health-toggle-${m.key}`}
+                              type="button"
+                              aria-expanded={isExpanded}
+                              aria-controls={`health-detail-${m.key}`}
+                              onClick={(event) => { event.stopPropagation(); toggleMetric(m.key); }}
+                              className="inline-flex items-center gap-1.5 text-sm text-slate-800 rounded focus-ring"
+                            >
+                              {isExpanded ? <ChevronDown className="w-3.5 h-3.5 text-slate-400" /> : <ChevronRight className="w-3.5 h-3.5 text-slate-400" />}
+                              {m.label}
+                            </button>
                             <CaliberNote note={metricCaliberNote(m.key)} />
                             {m.includedInOverall === false && <span className="text-[11px] text-slate-400">参考</span>}
                           </div>
@@ -727,18 +751,16 @@ export function HealthPage({
                             {fmtMetric(m.value, m.unit, unconfigured)}
                           </span>
                         </td>
-                        <td className="px-2 py-2.5 text-xs text-slate-600">{baselineText(m.key, thresholds, stage)}</td>
+                        <td className="px-2 py-2.5 text-xs text-slate-600">{baselineText(m, report.effectiveThresholds)}</td>
                         <td className="px-2 py-2.5 text-right">
-                          <span className={`text-xs font-medium ${
-                            deviation.tone === 'flat' ? 'text-emerald-600' : 'text-amber-600'
-                          }`}>{deviation.text}</span>
+                          <span className={`text-xs font-medium ${STATUS_STYLE[m.status].text}`}>{deviation}</span>
                         </td>
                         <td className="px-4 py-2.5 text-right">
                           <StatusDot status={m.status} />
                           {m.dataWarning && <div className="text-[11px] text-amber-700 mt-0.5">{m.dataWarning}</div>}
                         </td>
                       </tr>
-                      <tr hidden={!isExpanded} className="border-b border-slate-50 bg-slate-50/50">
+                      <tr id={`health-detail-${m.key}`} hidden={!isExpanded} onKeyDown={(event) => collapseOnEscape(event, m.key)} className="border-b border-slate-50 bg-slate-50/50">
                         <td colSpan={5} className="px-4 py-3">
                           <p className="text-xs text-slate-500 leading-relaxed">{metricCaliberNote(m.key)}</p>
                           {m.key === 'span' && (
@@ -774,11 +796,11 @@ export function HealthPage({
             <summary className="px-4 py-2.5 text-sm text-slate-700 cursor-pointer hover:bg-slate-50/70">
               数据完整度
               <span className="ml-2 text-xs text-slate-500">
-                可计算指标 {report.dataCompleteness.availableMetrics}/{report.dataCompleteness.totalMetrics} · 未判定 {summary.unavailable} 项
+                {availability} · {judgment}
               </span>
             </summary>
             <div role="region" aria-label="数据完整度" className="px-4 pb-4 text-xs text-slate-600 leading-relaxed">
-              <p>可计算指标 {report.dataCompleteness.availableMetrics}/{report.dataCompleteness.totalMetrics} · 未判定 {summary.unavailable} 项（不计入红黄绿）</p>
+              <p>{availability} · {judgment}（不计入红黄绿）</p>
               <p>已设负责人 {report.dataCompleteness.departmentsWithLeader}/{report.dataCompleteness.totalDepartments} 个部门 · 已配置直属编制 {report.dataCompleteness.departmentsWithHeadcount}/{report.dataCompleteness.totalDepartments} 个部门</p>
               <p>管理类型默认归知识型：{report.dataCompleteness.managementTypeDefaults} 名下属{report.dataCompleteness.unmappedJobFamilies.length > 0 ? ` · 未映射岗位序列：${report.dataCompleteness.unmappedJobFamilies.join('、')}` : ''}</p>
               <p>继任：{report.dataCompleteness.successionUnconfigured}/{report.dataCompleteness.criticalPositions} 个关键岗位未录入继任人{report.succession.configured ? '' : '（继任指标显示为未配置）'}</p>
@@ -848,22 +870,6 @@ export function HealthPage({
           )}
         </section>
 
-        {/* AI 位：本页不再给建议，结论交给后续 AI 分析 */}
-        <section aria-label="AI 深度分析" className="rounded-2xl border border-dashed border-indigo-300 bg-gradient-to-br from-indigo-50/90 to-violet-50/60 px-4 py-3.5 flex items-center gap-3">
-          <span className="w-9 h-9 rounded-xl bg-white grid place-items-center shadow-sm text-indigo-500 shrink-0">
-            <Sparkles className="w-4 h-4" />
-          </span>
-          <div className="min-w-0">
-            <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-2">
-              AI 深度分析
-              <span className="text-[10px] font-bold text-indigo-600 bg-white rounded-full px-2 py-0.5">即将上线</span>
-            </h3>
-            <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
-              补充业务上下文后，由 AI 给出结论、优先级与调整建议。本页只呈现可复算的事实与偏离，不再直接给建议。
-            </p>
-          </div>
-        </section>
-
         {/* 页脚：诊断基准（原业务场景 + 企业阶段 + 阈值设置合并于此） */}
         <footer aria-label="诊断基准" className="flex flex-wrap items-center gap-2 border-t border-slate-200 pt-3 pb-1 text-xs text-slate-500">
           <Gauge className="w-3.5 h-3.5" />
@@ -872,6 +878,7 @@ export function HealthPage({
             调整基准
           </button>
         </footer>
+        <section aria-label="AI 深度分析" className="text-xs text-slate-500">AI 深度分析暂未开放</section>
       </div>
 
       {/* 诊断基准弹窗：三档 + 高级阈值 */}
@@ -882,6 +889,7 @@ export function HealthPage({
           role="presentation"
         >
           <div
+            ref={baselineRef}
             role="dialog"
             aria-modal="true"
             aria-label="诊断基准"
@@ -895,7 +903,7 @@ export function HealthPage({
             <div className="grid md:grid-cols-3 gap-3 px-5 py-4">
               {(Object.keys(STAGE_PRESETS) as OrganizationStage[]).map((s) => {
                 const p = STAGE_PRESETS[s];
-                const r = p.thresholds.managementRanges?.[s]?.knowledge ?? DEFAULT_MANAGEMENT_RANGES[s].knowledge;
+                const r = thresholds.managementRanges?.[s]?.knowledge ?? DEFAULT_MANAGEMENT_RANGES[s].knowledge;
                 const active = s === stage;
                 return (
                   <button

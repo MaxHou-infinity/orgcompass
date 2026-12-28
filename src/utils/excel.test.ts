@@ -126,21 +126,18 @@ describe('buildDepartmentTree', () => {
     expect(collectEmployees(后端!)).toHaveLength(1);
   });
 
-  it('路径前缀匹配优先：同名子部门不挂在匹配父级下时，归属到最深可匹配部门', () => {
-    // 华东区 挂在 市场部 下；员工声称 销售部/华东区（销售部下无华东区）
+  it('不同父级下的同名部门分别建树，人员不能退回到父部门', () => {
     const employees: Employee[] = [
       emp({ name: '周九', employeeId: 'E007', dept1: '市场部', dept2: '华东区' }),
       emp({ name: '吴十', employeeId: 'E008', dept1: '销售部', dept2: '华东区' }),
     ];
 
     const tree = buildDepartmentTree(employees, []);
-    // 吴十：路径匹配停在 销售部（其 children 无 华东区）
-    const 销售部 = findDept(tree, '销售部');
-    expect(销售部).toBeDefined();
-    expect(销售部!.employees.map(e => e.employeeId)).toContain('E008');
-    // 周九 归到 市场部/华东区
-    const 华东区 = findDept(tree, '华东区');
-    expect(华东区!.employees.map(e => e.employeeId)).toContain('E007');
+    for (const [parent, id] of [['市场部', 'E007'], ['销售部', 'E008']]) {
+      const root = findDept(tree, parent)!;
+      expect(root.employees).toHaveLength(0);
+      expect(root.children).toMatchObject([{ name: '华东区', employees: [{ employeeId: id }] }]);
+    }
   });
 
   it('部门按中文名称排序', () => {
@@ -219,13 +216,19 @@ describe('buildOrgExcelBytes / exportToExcel', () => {
       expanded: true,
       positions: [],
     }];
-    await exportToExcel(tree);
+    await expect(exportToExcel(tree)).resolves.toBe(true);
     expect(saveFile).toHaveBeenCalledOnce();
     expect(saveFile).toHaveBeenCalledWith(
       '组织架构数据.xlsx',
       expect.any(Uint8Array),
       'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     );
+  });
+
+  it('组织 Excel 原样返回取消，写入失败则上抛', async () => {
+    vi.mocked(saveFile).mockResolvedValueOnce(false).mockRejectedValueOnce(new Error('写入失败'));
+    await expect(exportToExcel([])).resolves.toBe(false);
+    await expect(exportToExcel([])).rejects.toThrow('写入失败');
   });
 });
 

@@ -9,7 +9,8 @@ it('单方案保留鼠标和键盘说明，点击可复制；成功后关闭提�
   render(<ScenarioCompareButton canCompare={false} onCompare={compare} onDuplicateCurrent={duplicate} />);
   const button = screen.getByRole('button', { name: '场景对比' });
   expect(button.hasAttribute('disabled')).toBe(false);
-  expect(button.getAttribute('aria-disabled')).toBe('true');
+  expect(button.hasAttribute('aria-disabled')).toBe(false);
+  expect(button.getAttribute('aria-haspopup')).toBe('dialog');
   fireEvent.mouseEnter(button);
   expect(screen.getByRole('tooltip').textContent).toBe('需要至少 2 个方案才能对比');
   fireEvent.mouseLeave(button); expect(screen.queryByRole('tooltip')).toBeNull();

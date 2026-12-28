@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, waitFor, within } from '@testing-library/react';
 import { PositionBoardPage } from './PositionBoardPage';
 import { DEFAULT_LEVELS } from '../utils/levels';
+import * as tauri from '../utils/tauri';
 import type { Department, Employee, Position, Scenario } from '../types';
 
 /**
@@ -17,6 +18,7 @@ import type { Department, Employee, Position, Scenario } from '../types';
  */
 
 afterEach(cleanup);
+afterEach(() => { vi.restoreAllMocks(); });
 
 const T = '2026-09-01T00:00:00.000Z';
 const pos = (id: string, deptId: string, name: string, headcount = 0, extra: Partial<Position> = {}): Position =>
@@ -272,5 +274,67 @@ describe('V2.4.0 筛选与返回', () => {
   it('范围内没有岗位时给出可行动的空白态', () => {
     fixture([{ id: 'd1', name: '空部门', level: 1, expanded: true, children: [], employees: [], positions: [] }], []);
     expect(page().textContent).toContain('还没有岗位');
+  });
+});
+
+describe('v2.5.4 岗位清单跨视图一致性', () => {
+  it('部门筛选后，两种视图的候选人与排序一致，跨部门人员仍显示现岗', () => {
+    const { departments, employees } = twoDepts();
+    const h = fixture(departments, employees);
+    fireEvent.change(within(page()).getByLabelText('部门范围'), { target: { value: 'd1' } });
+    const panel = () => page().querySelector('[data-assign-row="p2"]') as HTMLElement;
+    const options = () => Array.from(panel().querySelectorAll('[data-candidate]'), (el) => el.textContent);
+    const row = page().querySelector('[data-position-row="p2"]') as HTMLElement;
+    fireEvent.click(within(row).getByRole('button', { name: '套岗' }));
+    const before = options();
+    expect(before).toHaveLength(3);
+    expect(before[0]).toContain('同部门');
+    expect(before[1]).toContain('同部门');
+    expect(before[2]).toContain('现属 市场部 › 前端工程师');
+    expect(before[2]).not.toContain('同部门');
+    fireEvent.click(within(panel()).getByRole('button', { name: '收起' }));
+    fireEvent.click(within(page()).getByRole('button', { name: '按岗位' }));
+    fireEvent.click(within(page()).getByRole('button', { name: '后端工程师' }));
+    const sub = page().querySelector('[data-subrow="p2"]') as HTMLElement;
+    fireEvent.click(within(sub).getByRole('button', { name: '套岗' }));
+    expect(options()).toEqual(before);
+    fireEvent.click(within(panel()).getByRole('button', { name: /王五/ }));
+    expect(h.onAssignEmployee).toHaveBeenCalledWith('e3', 'p2');
+    expect(panel()).toBeNull();
+  });
+
+  it('真实满编筛选后的卡片、Excel 汇总与明细均不包含其他行的缺口与成本', async () => {
+    const { departments, employees } = twoDepts();
+    const save = vi.spyOn(tauri, 'saveFile').mockResolvedValue(true);
+    fixture(departments, employees);
+    const summary = within(page()).getByRole('group', { name: '筛选结果汇总' });
+    const total = (name: string) => within(summary).getByText(name).nextElementSibling?.textContent;
+    expect(total('待补人数')).toBe('2');
+    fireEvent.click(within(page()).getByRole('button', { name: '真实满编' }));
+    expect(total('岗位')).toBe('1');
+    expect(total('待补人数')).toBe('0');
+    expect(total('编制合计')).toBe('1');
+    fireEvent.click(within(page()).getByRole('button', { name: '导出 Excel' }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    const XLSX = await import('xlsx');
+    const wb = XLSX.read(save.mock.calls[0][1], { type: 'array' });
+    const rows = XLSX.utils.sheet_to_json(wb.Sheets['岗位缺口清单']);
+    expect(rows).toEqual([expect.objectContaining({ 完整部门路径: '市场部', 待补人数: 0 })]);
+    const meta = XLSX.utils.sheet_to_json<{ 项: string; 值: string | number }>(wb.Sheets['汇总与口径']);
+    expect(Object.fromEntries(meta.map(({ 项, 值 }) => [项, 值]))).toMatchObject({
+      筛选: '真实满编', 岗位数: 1, 待补人数合计: 0, 超额人数合计: 0, 有待补岗位数: 0,
+      '已知缺口成本合计(万元/月)': 0, 无法估算成本岗位数: 0,
+    });
+  });
+
+  it('同名岗位跨部门一缺一超时，两项并列展示', () => {
+    const { departments, employees } = twoDepts();
+    const another = emp('e4', '同事', 'p3');
+    departments[1].employees.push(another);
+    fixture(departments, [...employees, another]);
+    fireEvent.click(within(page()).getByRole('button', { name: '按岗位' }));
+    const merged = page().querySelector('[data-position-name-row="前端工程师"]') as HTMLElement;
+    expect(merged.textContent).toContain('缺 1');
+    expect(merged.textContent).toContain('超 1');
   });
 });

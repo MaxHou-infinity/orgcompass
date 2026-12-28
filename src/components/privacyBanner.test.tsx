@@ -80,7 +80,7 @@ describe('空工作区首屏', () => {
     expect(screen.getByRole('region', { name: '隐私与演示数据说明' })).toBeTruthy();
     expect(screen.getByRole('heading', { name: '先用虚构示例看一遍' })).toBeTruthy();
     const sampleButtons = screen.getAllByRole('button', { name: '载入示例数据' });
-    const download = screen.getByRole('button', { name: '下载空白模板' });
+    const download = screen.getByRole('button', { name: '下载员工示例表' });
     // 侧栏在前、空状态在后；空状态里示例按钮必须排在下载模板之前。
     expect(sampleButtons).toHaveLength(2);
     expect(sampleButtons[1].compareDocumentPosition(download) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();

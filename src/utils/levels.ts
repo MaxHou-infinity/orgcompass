@@ -123,7 +123,11 @@ function subscribe(callback: () => void): () => void {
 export function updateLevelConfigs(next: LevelConfig[]): void {
   cache = next;
   if (typeof localStorage !== 'undefined') {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // 此键仅是缓存。空间不足也要加载项目内的职级，并由工作区报告保存结果。
+    }
   }
   emit();
 }

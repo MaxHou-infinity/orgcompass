@@ -144,12 +144,17 @@ export function deriveManagementLoads(roots: Department[]) {
         ensure(owner, leader?.name ?? d.leaderName ?? d.leaderId!, d, true);
         // 子部门负责人本身也是上一级经理的一名下属，不以部门个数重复计人。
         const parent = [...ancestors].reverse().find((key) => key !== owner);
-        if (parent && !leader?.reportsToEmployeeId) add(candidates, owner, parent);
+        if (parent && !leader?.reportsToEmployeeId && !leader?.reportingIssue) add(candidates, owner, parent);
       }
       const path = owner ? [...ancestors, owner] : ancestors;
       for (const e of d.employees) {
         if (e.isVirtual) continue;
         const key = roles.personKey(e);
+        if (e.reportingIssue && !e.reportsToEmployeeId) {
+          invalid.add(key);
+          reasons.set(key, e.reportingIssue);
+          continue;
+        }
         if (e.reportsToEmployeeId) {
           const manager = roles.resolve(e.reportsToEmployeeId);
           if (!manager || roles.personKey(manager) === key) {

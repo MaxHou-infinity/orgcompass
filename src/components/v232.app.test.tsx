@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import * as XLSX from 'xlsx';
 import App from '../App';
 import { createProject, loadProject, PROJECT_STORAGE_KEY } from '../utils/project';
+import * as tauri from '../utils/tauri';
 import type { Department, Employee } from '../types';
 
 /**
@@ -102,6 +103,19 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
+it('用户取消桌面 Excel 保存时只报告取消', async () => {
+  seedWithHeadcount();
+  const saveFile = vi.spyOn(tauri, 'saveFile').mockResolvedValue(false);
+  render(<App />);
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: '导出Excel' }));
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  expect(saveFile).toHaveBeenCalledOnce();
+  expect(screen.queryByText('Excel 已导出')).toBeNull();
+  expect(screen.getByText('已取消导出')).toBeDefined();
+});
+
 describe('v2.3.2 App 入口：重导入不清零编制', () => {
   it('重传员工表后，已配置的编制 5 仍在（回退 App 层继承调用即失败）', async () => {
     seedWithHeadcount();
@@ -159,7 +173,28 @@ describe('v2.3.2 App 入口：组织架构模板 = 补充层', () => {
     expect(p.orgTemplates?.length).toBe(2);
   });
 
-  it('重传同一模板：先收回上一份的空部门，结果不叠加，且徽标反映真实补充层状态', async () => {
+  it('重传同一模板保留无人部门的岗位 ID 与编制，重开后仍可核对', async () => {
+    const project = createProject('补充表重传');
+    project.orgTemplates = [{ dept1: '人力资源部', deptLevel: '1' }];
+    project.scenarios[0].departments = [{
+      id: 'hr', name: '人力资源部', level: 1, expanded: true, employees: [], children: [],
+      positions: [{ id: 'hrbp', departmentId: 'hr', name: '业务岗', headcount: 3, status: 'active', createdAt: t, updatedAt: t }],
+    }];
+    storage.set(PROJECT_STORAGE_KEY, JSON.stringify(project));
+    for (let i = 0; i < 2; i++) {
+      const { container, unmount } = render(<App />);
+      await upload(fileInputs(container)[1], templateFile());
+      const dialog = screen.getByRole('dialog', { name: '应用组织架构模板（补充层）' });
+      expect(dialog.textContent).not.toContain('收回上一份模板留下的空部门');
+      fireEvent.click(within(dialog).getByRole('button', { name: '确认执行' }));
+      save();
+      unmount();
+      const hr = findDept(loadProject()!.scenarios[0].departments, '人力资源部');
+      expect(hr).toMatchObject({ id: 'hr', positions: [{ id: 'hrbp', headcount: 3 }] });
+    }
+  });
+
+  it('替换模板只收回不再使用的空部门，结果不叠加，且徽标反映真实补充层状态', async () => {
     seedWithHeadcount();
     const { container } = render(<App />);
     const inputs = fileInputs(container);

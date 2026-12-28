@@ -2,7 +2,7 @@ import { useId, useState } from 'react';
 import { GitCompare } from 'lucide-react';
 import { AppModal } from './AppModal';
 
-/** 软禁用保留鼠标及键盘路径；两个入口共用说明与复制动作。 */
+/** 单场景时显示可操作的复制提示；两个入口共用说明与复制动作。 */
 export function ScenarioCompareButton({ canCompare, onCompare, onDuplicateCurrent }: {
   canCompare: boolean; onCompare: () => void; onDuplicateCurrent?: () => boolean | void;
 }) {
@@ -11,10 +11,10 @@ export function ScenarioCompareButton({ canCompare, onCompare, onDuplicateCurren
   const [hint, setHint] = useState(false);
   const [error, setError] = useState('');
   return <span className="relative inline-flex">
-    <button aria-disabled={!canCompare} aria-describedby={!canCompare && tooltip ? id : undefined}
+    <button aria-haspopup="dialog" aria-describedby={!canCompare && tooltip ? id : undefined}
       onMouseEnter={() => setTooltip(true)} onMouseLeave={() => setTooltip(false)} onFocus={() => setTooltip(true)} onBlur={() => setTooltip(false)}
       onClick={() => { setTooltip(false); if (canCompare) onCompare(); else { setError(''); setHint(true); } }}
-      className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm ${canCompare ? 'text-indigo-600 hover:bg-indigo-50' : 'text-slate-400 bg-slate-50 cursor-help'}`}>
+      className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm ${canCompare ? 'text-indigo-600 hover:bg-indigo-50' : 'text-indigo-700 bg-indigo-50 hover:bg-indigo-100'}`}>
       <GitCompare className="w-4 h-4" />场景对比
     </button>
     {!canCompare && tooltip && <span id={id} role="tooltip" className="absolute top-full right-0 z-50 w-56 rounded-lg border border-slate-200 bg-white p-2 text-xs text-slate-600 shadow-lg">需要至少 2 个方案才能对比</span>}

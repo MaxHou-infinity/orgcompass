@@ -1,3 +1,4 @@
+import { saveFile } from '../utils/tauri';
 import { SuccessionPanel } from './SuccessionPanel';
 import { ReportingChainsPanel } from './ReportingChainsPanel';
 import { FunctionalSpanTable } from './FunctionalManagement';
@@ -21,7 +22,7 @@ import {
   DEFAULT_HEALTH_THRESHOLDS,
   STAGE_PRESETS,
 } from '../utils/analytics';
-import { STATUS_STYLE, fmt, fmtCost, fmtMetric, isMetricUnconfigured } from '../utils/statusUI';
+import { STATUS_STYLE, fmt, fmtMetric, isMetricUnconfigured } from '../utils/statusUI';
 import { OrganizationCostSummary } from './OrganizationCostSummary';
 
 interface DiagnosticReportProps {
@@ -152,9 +153,15 @@ export function DiagnosticReport({
 
   const flat = flattenForDetail(departments);
   const summary = report.summary;
+  const vacancyStatus = report.l2.find((m) => m.key === 'vacancy')?.status ?? 'nodata';
 
-  const handlePrint = () => {
-    window.print();
+  const handlePrint = async () => {
+    try {
+      // macOS 的 Tauri 窗口返回 Promise，浏览器同步返回。
+      await window.print();
+    } catch {
+      onToast('无法打开打印窗口，请检查应用的打印权限');
+    }
   };
 
   const handleExportPng = async () => {
@@ -166,7 +173,6 @@ export function DiagnosticReport({
       const binary = atob(base64);
       const bytes = new Uint8Array(binary.length);
       for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-      const { saveFile } = await import('../utils/tauri');
       const ok = await saveFile(`诊断报告-${scenarioName}.png`, bytes, 'image/png');
       onToast(ok ? 'PNG 已导出' : '已取消导出');
     } catch (error) {
@@ -209,7 +215,7 @@ export function DiagnosticReport({
       </div>
 
       {/* 报告正文 */}
-      <div ref={reportRef} className="max-w-5xl mx-auto px-6 py-8 space-y-8 bg-white">
+      <div ref={reportRef} data-print-report="" className="max-w-5xl mx-auto px-6 py-8 space-y-8 bg-white">
         {/* 报告头部 */}
         <header className="border-b-2 border-slate-900 pb-4">
           <h1 className="text-2xl font-bold text-slate-900">组织架构诊断报告</h1>
@@ -243,15 +249,15 @@ export function DiagnosticReport({
             </div>
             <div className="rounded-2xl bg-white border border-slate-100 shadow-soft p-4">
               <div className="text-xs text-slate-500">编制缺口</div>
-              <div className={`text-2xl font-bold ${report.totals.totalGap == null ? 'text-slate-500' : report.totals.totalGap > 0 ? 'text-amber-600' : report.totals.totalGap < 0 ? 'text-red-600' : 'text-slate-900'}`}>
+              <div className={`text-2xl font-bold ${STATUS_STYLE[vacancyStatus].text}`}>
                 {report.totals.totalGap == null ? '未配置' : report.totals.totalGap > 0 ? `+${report.totals.totalGap}` : report.totals.totalGap}
               </div>
               <div className="text-xs text-slate-500 mt-1">{report.totals.totalGap == null ? '未配置编制，无法计算缺口' : '仅已配置部门；正=空岗，负=超编'}</div>
             </div>
             <div className="rounded-2xl bg-white border border-slate-100 shadow-soft p-4">
-              <div className="text-xs text-slate-500">月人力成本</div>
-              <div className="text-2xl font-bold text-slate-900">{fmtCost(report.totals.totalCost)}</div>
-              <div className="text-xs text-slate-500 mt-1">按职级成本映射</div>
+              <div className="text-xs text-slate-500">{report.costBreakdown.unknownEmployees ? '已知月人力成本' : '月人力成本'}</div>
+              <div className="text-2xl font-bold text-slate-900">{fmt(report.totals.totalCost)} <span className="text-xs font-medium text-slate-600">万元/月</span></div>
+              <div className="text-xs text-slate-500 mt-1">{report.costBreakdown.unknownEmployees ? `另有 ${report.costBreakdown.unknownEmployees} 人缺失` : '个人成本优先，缺失时按职级估算'}</div>
             </div>
           </div>
         </section>
@@ -261,7 +267,7 @@ export function DiagnosticReport({
         <SuccessionPanel data={report.succession} departments={departments} />
 
         <section aria-label="数据完整度" className="text-xs text-slate-600 border border-slate-200 rounded-xl p-3">
-          <b>数据完整度：</b>可计算指标 {report.dataCompleteness.availableMetrics}/{report.dataCompleteness.totalMetrics}；
+          <b>数据完整度：</b>有数值 {report.dataCompleteness.availableMetrics}/{report.dataCompleteness.totalMetrics} 项，纳入总评 {report.l2.filter((m) => m.includedInOverall).length} 项，其中暂不判定 {summary.unavailable} 项。
           已设负责人 {report.dataCompleteness.departmentsWithLeader}/{report.dataCompleteness.totalDepartments} 个部门；
           已配置直属编制 {report.dataCompleteness.departmentsWithHeadcount}/{report.dataCompleteness.totalDepartments} 个部门。
           数据缺失或样本不足的指标不计入红黄绿，已有数据的判读不能替代整体判断。
@@ -272,7 +278,7 @@ export function DiagnosticReport({
           <h2 className="text-base font-bold text-slate-900 mb-3">健康度指标</h2>
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
             {report.l2.map((m) => (
-              <div key={m.key} className={`rounded-2xl border ${STATUS_STYLE[m.status].border} ${STATUS_STYLE[m.status].bg} shadow-soft p-4`}>
+              <div key={m.key} className={`rounded-2xl border ${m.functionalSpans ? "col-span-2" : ""} ${STATUS_STYLE[m.status].border} ${STATUS_STYLE[m.status].bg} shadow-soft p-4`}>
                 <div className="text-xs text-slate-500">{m.label}</div>
                 <div className={`${isMetricUnconfigured(m.key, report.succession) ? 'text-2xl' : 'text-3xl'} font-bold ${STATUS_STYLE[m.status].text}`}>{fmtMetric(m.value, m.unit, isMetricUnconfigured(m.key, report.succession))}</div>
                 {m.dataWarning && <p className="text-xs text-amber-700">{m.dataWarning}</p>}
@@ -345,7 +351,7 @@ export function DiagnosticReport({
               {flat.map((d) => {
                 const metric = report.l3.find((row) => row.deptId === d.id);
                 const dist = Object.entries(
-                  d.employees.reduce<Record<string, number>>((agg, e) => {
+                  d.employees.filter((e) => !e.isVirtual).reduce<Record<string, number>>((agg, e) => {
                     agg[e.level] = (agg[e.level] || 0) + 1;
                     return agg;
                   }, {}),
@@ -360,7 +366,10 @@ export function DiagnosticReport({
                     </td>
                     <td className="py-2 text-slate-500">L{d.level}</td>
                     <td className="py-2 text-slate-600">{d.leaderName || '—'}</td>
-                    <td className="py-2 text-right text-slate-700">{metric?.actual ?? 0}</td>
+                    <td className="py-2 text-right text-slate-700">
+                      {metric?.subtreeEmployees ?? 0}
+                      {metric && metric.actual !== metric.subtreeEmployees && <div className="text-xs text-slate-500">编制覆盖 {metric.actual}</div>}
+                    </td>
                     <td title={metric?.headcountSource} className="py-2 text-right text-slate-600">{metric?.headcount ?? '—'}</td>
                     <td className="py-2 text-right text-slate-600">
                       {metric?.gap ?? '—'}
@@ -385,7 +394,7 @@ export function DiagnosticReport({
                   <th className="text-right py-2 font-medium">编制</th>
                   <th className="text-right py-2 font-medium">在岗</th>
                   <th className="text-right py-2 font-medium">缺口</th>
-                  <th className="text-right py-2 font-medium">缺口成本</th>
+                  <th className="text-right py-2 font-medium">缺口成本（万元/月）</th>
                 </tr>
               </thead>
               <tbody>
@@ -412,7 +421,7 @@ export function DiagnosticReport({
                         </span>
                       ) : (
                         <span className={p.gapCost > 0 ? 'text-amber-600' : p.gapCost < 0 ? 'text-red-600' : 'text-slate-500'}>
-                          {fmtCost(p.gapCost)}
+                          {fmt(p.gapCost)}
                         </span>
                       )}
                     </td>
@@ -421,7 +430,7 @@ export function DiagnosticReport({
               </tbody>
             </table>
             <p className="text-xs text-slate-500 mt-2 leading-snug">
-              岗位级缺口 = 平均月成本 × 缺口；目标职级/带宽优先，缺省回退在岗均值。冻结岗位不计缺口。
+              岗位待补成本 = 岗位单位成本 × 待补人数。按职级带宽、目标职级、在岗实际成本的顺序估算。冻结岗位不计缺口。
             </p>
           </section>
         )}

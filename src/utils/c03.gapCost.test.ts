@@ -47,7 +47,7 @@ describe('C03 缺口成本汇总与差额口径', () => {
     const diff = computeDiffTotals(base, tgt, TH);
     expect(diff.gapCostDelta).toBeNull();
     expect(formatGapCostSide(b)).toContain('未估');
-    expect(formatGapCostSide(b)).not.toBe('0w');
+    expect(formatGapCostSide(b)).not.toBe('0 万元/月');
     expect(formatGapCostDelta(diff.gapCostDelta)).toBe('无数据/不可比');
   });
 
@@ -59,7 +59,7 @@ describe('C03 缺口成本汇总与差额口径', () => {
     expect(tot.totalGapCost).toBeNull();
     expect(tot.gapCostKnownSubtotal).toBe(4);
     expect(tot.gapCostUnestimatedCount).toBe(1);
-    expect(formatGapCostSide(tot)).toBe('4w（已知小计，另有 1 项无法估算）');
+    expect(formatGapCostSide(tot)).toBe('4 万元/月（已知小计，另有 1 项无法估算）');
     const diff = computeDiffTotals(s, s, TH);
     expect(diff.gapCostDelta).toBeNull();
   });
@@ -70,9 +70,9 @@ describe('C03 缺口成本汇总与差额口径', () => {
     expect(z.gapCostIncomplete).toBe(false);
     expect(z.totalGapCost).toBe(0);
     expect(z.gapCostKnownSubtotal).toBe(0);
-    expect(formatGapCostSide(z)).toBe('0w');
+    expect(formatGapCostSide(z)).toBe('0 万元/月');
     expect(computeDiffTotals(zero, zero, TH).gapCostDelta).toBe(0);
-    expect(formatGapCostDelta(0)).toBe('Δ 0w');
+    expect(formatGapCostDelta(0)).toBe('Δ 0 万元/月');
   });
 
   it('A-C03-04 两侧完整且不同：差额为两已知值之差', () => {
@@ -90,7 +90,7 @@ describe('C03 缺口成本汇总与差额口径', () => {
     const tot = computeScenarioTotals(s, TH);
     expect(tot.totalGapCost).toBeNull();
     expect(tot.gapCostIncomplete).toBe(true);
-    expect(formatGapCostSide(tot)).not.toBe('0w');
+    expect(formatGapCostSide(tot)).not.toBe('0 万元/月');
     expect(computeDiffTotals(s, s, TH).gapCostDelta).toBeNull();
   });
 
@@ -102,7 +102,7 @@ describe('C03 缺口成本汇总与差额口径', () => {
     expect(computeScenarioTotals(base, TH).totalGapCost).toBe(4);
     expect(t.totalGapCost).toBeNull();
     expect(diff.gapCostDelta).toBeNull();
-    expect(formatGapCostSide(t)).not.toBe('0w');
+    expect(formatGapCostSide(t)).not.toBe('0 万元/月');
     expect(formatGapCostDelta(diff.gapCostDelta)).toBe('无数据/不可比');
   });
 
@@ -112,7 +112,7 @@ describe('C03 缺口成本汇总与差额口径', () => {
     expect(tot.totalGap).toBe(0);
     expect(tot.totalGapCost).toBe(0);
     expect(tot.gapCostIncomplete).toBe(false);
-    expect(formatGapCostSide(tot)).toBe('0w');
+    expect(formatGapCostSide(tot)).toBe('0 万元/月');
   });
 
   it('A-C03-09 / REQ-C03-08 多根已知与未知混合', () => {
@@ -124,6 +124,6 @@ describe('C03 缺口成本汇总与差额口径', () => {
     expect(tot.totalGapCost).toBeNull();
     expect(tot.gapCostKnownSubtotal).toBe(8);
     expect(tot.gapCostUnestimatedCount).toBe(1);
-    expect(formatGapCostSide(tot)).toBe('8w（已知小计，另有 1 项无法估算）');
+    expect(formatGapCostSide(tot)).toBe('8 万元/月（已知小计，另有 1 项无法估算）');
   });
 });

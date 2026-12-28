@@ -51,7 +51,7 @@ def run() -> int:
                           app.page.locator(f'[data-page="{anchor}"] button:has-text("返回画布")').count() == 1)
                 rep.check(f"「{label}」打开了就不再显示画布",
                           app.page.locator(".workspace-canvas [data-dept-id]").count() == 0)
-                app.page.click('button:has-text("返回画布")')
+                app.page.get_by_role("button", name="返回画布", exact=True).click()
                 app.page.wait_for_timeout(600)
                 rep.check(f"「{label}」返回后画布恢复",
                           app.page.locator(".workspace-canvas [data-dept-id]").count() > 0)
@@ -68,7 +68,7 @@ def run() -> int:
                     if app.page.locator(f'[data-page="{a}"]').count() > 0
                 ]
                 rep.check(f"「{label}」打开时只有它一个子页面", visible == [anchor], f"实际={visible}")
-                app.page.click('button:has-text("返回画布")')
+                app.page.get_by_role("button", name="返回画布", exact=True).click()
                 app.page.wait_for_timeout(500)
 
         rep.case("③ 子页面互斥", case_exclusive)
@@ -87,14 +87,14 @@ def run() -> int:
             rep.check("胜任度 → 岗位与编制 直接切换成功",
                       app.page.locator('[data-page="position-board"]').count() == 1
                       and app.page.locator('[data-page="competency"]').count() == 0)
-            app.page.click('button:has-text("返回画布")')
+            app.page.get_by_role("button", name="返回画布", exact=True).click()
             app.page.wait_for_timeout(500)
 
         rep.case("④ 子页面之间直接切换", case_switch_directly)
 
         # ── ⑤ 「人岗核对」搬进健康度（有数据时才出现，且不给二次弹窗）──
         def case_issues_in_health() -> None:
-            seed = json.loads(load_seed())
+            seed = json.loads(load_seed(browser))
             sc = next(x for x in seed["scenarios"] if x["id"] == seed["currentScenarioId"])
             victim = None
 
@@ -119,18 +119,43 @@ def run() -> int:
                       app2.page.locator('button:has-text("人岗核对")').count() == 0)
             app2.page.click('.workspace-actions button:has-text("健康度")')
             app2.page.wait_for_timeout(1000)
-            section = app2.page.locator("[data-issues-section]")
-            if rep.check("健康度页面里出现「人岗核对」区块", section.count() == 1):
-                txt = section.inner_text()
-                rep.check("区块写明问题项数", "项数据问题" in txt, txt.replace("\n", " ")[:70])
-                rep.check("区块直接列出明细（不需要再点开弹窗）",
-                          victim["name"] in txt or "岗位不存在" in txt or "归档" in txt)
+            summary = app2.page.locator('[data-page="health"] summary').filter(has_text="人岗核对")
+            if rep.check("健康度页面里出现「人岗核对」区块", summary.count() == 1 and summary.is_visible()):
+                section = summary.locator("..")
+                if not section.evaluate("(el) => el.open"):
+                    summary.click()
+                issues = section.locator("li")
+                rep.check("区块写明问题项数", "项数据问题" in summary.inner_text() and issues.count() > 0)
+                match = issues.filter(has_text=victim["name"]).filter(has_text="岗位不存在")
+                rep.check("展开后可见指定人员的岗位失效明细", match.count() == 1 and match.first.is_visible())
                 rep.check("区块不触发弹窗", app2.page.locator('[role="dialog"]').count() == 0)
             rep.check("健康度页面无控制台错误", not app2.console_errors, "; ".join(app2.console_errors[:2]))
             app2.screenshot("tests/e2e/shots/21-health-issues.png", '[data-page="health"]')
             app2.close()
 
         rep.case("⑤ 人岗核对收进健康度", case_issues_in_health)
+
+        def case_switch_by_keyboard() -> None:
+            trigger = app.page.get_by_title("切换场景", exact=True)
+            trigger.press("Enter")
+            app.page.keyboard.press("Tab")
+            current = app.page.locator('header button[aria-current="true"]')
+            rep.check("Tab 能进入场景选项", current.evaluate("(el) => document.activeElement === el"))
+            current.press("Escape")
+            rep.check("Esc 关闭切换器并返回触发按钮", trigger.evaluate("(el) => document.activeElement === el")
+                      and trigger.get_attribute("aria-expanded") == "false")
+            trigger.press("Space")
+            current_name = current.get_attribute("title")
+            app.page.get_by_role("button", name=f"复制场景「{current_name}」", exact=True).press("Enter")
+            copy_name = f"{current_name} 副本"
+            app.page.get_by_role("button", name=f"切换到场景「{copy_name}」", exact=True).last.press("Space")
+            rep.check("空格切到副本并恢复焦点", copy_name in trigger.inner_text()
+                      and trigger.evaluate("(el) => document.activeElement === el"))
+            trigger.press("Enter")
+            app.page.get_by_role("button", name=f"切换到场景「{current_name}」", exact=True).first.press("Enter")
+            rep.check("回车切回原场景", copy_name not in trigger.inner_text() and current_name in trigger.inner_text())
+
+        rep.case("⑥ 键盘切换场景与焦点返回", case_switch_by_keyboard)
 
         def case_health() -> None:
             rep.check("全程无控制台错误", not app.console_errors, "; ".join(app.console_errors[:2]))

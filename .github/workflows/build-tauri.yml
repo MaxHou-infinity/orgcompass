@@ -20,7 +20,7 @@ jobs:
       matrix:
         include:
           # macOS (Apple Silicon；Intel runner 已被 GitHub 退役)
-          - platform: macos-14
+          - platform: macos-15
             args: '--target aarch64-apple-darwin'
           # Windows
           - platform: windows-latest
@@ -42,7 +42,7 @@ jobs:
       - name: 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-14' && 'aarch64-apple-darwin' || '' }}
+          targets: ${{ matrix.platform == 'macos-15' && 'aarch64-apple-darwin' || '' }}
 
       - name: Rust 构建缓存
         uses: Swatinem/rust-cache@v2

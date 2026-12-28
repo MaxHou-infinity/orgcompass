@@ -2,7 +2,7 @@ import { useDialogFocus } from '../utils/useDialogFocus';
 import { useEffect, useRef, useState } from 'react';
 import { X, FileDown, FileUp, Plus, Copy, Trash2, Check, FolderOpen, Pencil, AlertTriangle, History } from 'lucide-react';
 import { ProjectFile } from '../types';
-import type { ProjectBackupInfo } from '../utils/project';
+import { hasBackupData, type ProjectBackupInfo } from '../utils/project';
 
 interface ProjectModalProps {
   open: boolean;
@@ -36,7 +36,7 @@ function fmtTime(iso?: string): string {
 }
 
 /**
- * v2.3.1（F-12）历史快照区：导入 .orgproj / 清空工作区 / 恢复快照前，
+ * v2.3.1（F-12）历史快照区：导入 .orgproj / 清空当前场景 / 恢复快照前，
  * 系统都会把当时的自动保存原样留档，这里提供可恢复入口 —— 否则「有备份但拿不回来」。
  */
 function BackupSection({
@@ -56,7 +56,7 @@ function BackupSection({
       </h3>
       {backups.length === 0 ? (
         <p className="text-xs text-slate-400">
-          暂无快照。导入 .orgproj、清空工作区或恢复快照时，系统会自动把当时的工作区留档（保留最近 5 份）。
+          暂无快照。导入 .orgproj、清空当前场景或恢复快照时，系统会自动把当时的工作区留档（保留最近 5 份）。
         </p>
       ) : (
         <ul className="space-y-2">
@@ -135,10 +135,7 @@ export function ProjectModal({
     if (open && focusImport) setConfirmImportOpen(true);
   }, [open, focusImport]);
 
-  // v2.3.2：空白工作区不允许「另存为」—— 否则会导出一份空项目，
-  // 之后拿它恢复当然还是空的，用户会以为「恢复功能坏了」。
-  const currentScenario = project.scenarios.find((s) => s.id === currentScenarioId) ?? project.scenarios[0];
-  const hasData = (currentScenario?.departments.length ?? 0) > 0;
+  const hasData = hasBackupData(project);
 
   if (!open) return null;
 
@@ -303,7 +300,7 @@ export function ProjectModal({
               <button
                 onClick={onExport}
                 disabled={!hasData}
-                title={hasData ? '另存为 .orgproj（文件名自动带时间戳）' : '当前工作区没有部门，导出会得到一份空项目'}
+                title={hasData ? '另存为 .orgproj（文件名自动带时间戳）' : '当前项目暂无可备份的数据'}
                 className="flex items-center justify-center gap-2 px-4 py-2.5 bg-blue-500 text-white rounded-xl hover:bg-blue-600 disabled:opacity-50 disabled:cursor-not-allowed transition-colors shadow-sm"
               >
                 <FileDown className="w-4 h-4" />
@@ -325,7 +322,7 @@ export function ProjectModal({
                   <div className="space-y-1">
                     <p className="font-semibold">导入会整体替换当前工作区</p>
                     <p>
-                      当前 {project.scenarios.length} 个场景会被导入文件中的场景取代（系统会先自动留一份可恢复快照）。
+                      当前 {project.scenarios.length} 个场景会被导入文件中的场景取代。已有数据会先备份为快照，备份失败时停止替换。
                       如需保留现有内容的独立文件，请先「另存为 .orgproj」。
                     </p>
                   </div>

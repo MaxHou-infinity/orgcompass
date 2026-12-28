@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import App from '../App';
+import { ScenarioSwitcher } from './ScenarioSwitcher';
 import { INDUSTRY_TEMPLATES } from '../utils/industryTemplates';
 import { createProject, PROJECT_STORAGE_KEY } from '../utils/project';
 
@@ -64,7 +65,7 @@ describe('V2.4.0 顶部菜单不再有「工具模板」「行业模板」', () 
 describe('V2.4.0 模板下载挪进左侧「文件上传」并与其配对', () => {
   it('两个上传行各自带一个「模板」下载按钮', () => {
     render(<App />);
-    expect(screen.getByTitle(/下载「员工信息」Excel 模板/)).toBeTruthy();
+    expect(screen.getByTitle(/下载「员工信息」Excel 模板.*3 人示例.*万元\/月/)).toBeTruthy();
     expect(screen.getByTitle(/下载「组织架构」Excel 模板/)).toBeTruthy();
   });
 
@@ -126,8 +127,28 @@ describe('V2.4.0 顶部栏合并为一行', () => {
   it('保存状态与场景切换器也在同一行里', () => {
     const { container } = render(<App />);
     const header = container.querySelector('header')!;
-    expect(header.textContent).toContain('已保存');
+    expect(within(header).getByRole('status').textContent).toContain('已保存');
     expect(header.textContent).toContain('场景');
+  });
+
+  it('删除场景可以取消且不会切换场景，确认后焦点返回触发器', () => {
+    const initial = createProject('切换测试').scenarios[0];
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
+    const onDelete = vi.fn();
+    const onSwitch = vi.fn();
+    render(<ScenarioSwitcher scenarios={[initial, { ...initial, id: 'copy', name: '副本' }]}
+      currentScenarioId={initial.id} onSwitch={onSwitch} onDelete={onDelete}
+      onCreate={vi.fn()} onDuplicate={vi.fn()} onRename={vi.fn()} onManage={vi.fn()} />);
+    const trigger = screen.getByTitle('切换场景');
+    fireEvent.click(trigger);
+    const remove = screen.getByRole('button', { name: '删除场景「副本」' });
+    fireEvent.click(remove);
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('副本'));
+    expect(onDelete).not.toHaveBeenCalled();
+    fireEvent.click(remove);
+    expect(onDelete).toHaveBeenCalledExactlyOnceWith('copy');
+    expect(onSwitch).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(trigger);
   });
 
   it('品牌块带版本号 title（版本仍可查，只是不占版面）', () => {

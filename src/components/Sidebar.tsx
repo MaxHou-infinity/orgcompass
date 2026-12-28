@@ -24,6 +24,8 @@ interface SidebarProps {
   onRefreshCanvas: () => void;
   departments: Department[];
   hasData: boolean;
+  canBackup?: boolean;
+  canvasActive?: boolean;
   /** 是否已成功上传员工信息 / 组织架构（用于显示 已载入/未载入 状态条） */
   hasEmployees: boolean;
   hasOrgTemplate: boolean;
@@ -45,6 +47,8 @@ export function Sidebar({
   onRefreshCanvas,
   departments,
   hasData,
+  canBackup = hasData,
+  canvasActive = true,
   hasEmployees,
   hasOrgTemplate,
 }: SidebarProps) {
@@ -153,7 +157,7 @@ export function Sidebar({
               <span className="shrink-0 text-[10px] text-slate-400">模板</span>
               <button
                 onClick={onDownloadEmployeeTemplate}
-                title="下载「员工信息」Excel 模板（姓名/工号/职级/岗位/一~六级部门）—— 填好后上传到上面的「员工信息」行，即可生成架构图"
+                title="下载「员工信息」Excel 模板（含 3 人示例，成本为万元/月，姓名/工号/职级/岗位/一~六级部门）—— 填好后上传到上面的「员工信息」行，即可生成架构图"
                 className="flex flex-1 min-w-0 items-center justify-center gap-1 px-1.5 py-1 rounded-lg text-[10px] text-slate-500 whitespace-nowrap border border-slate-200 bg-white hover:text-indigo-600 hover:border-indigo-300 hover:bg-indigo-50/50 transition-colors"
               >
                 <Download className="w-3 h-3 shrink-0" />
@@ -233,11 +237,12 @@ export function Sidebar({
           <div className="space-y-1.5">
             <button
               onClick={onExportPng}
-              disabled={!hasData}
+              disabled={!hasData || !canvasActive}
+              title={canvasActive ? '导出当前画布为 PNG' : '请返回画布后导出 PNG'}
               className="flex items-center justify-center gap-1.5 w-full px-3 py-1.5 bg-white text-slate-700 border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 disabled:cursor-not-allowed transition-colors shadow-sm"
             >
               <Image className="w-3.5 h-3.5" />
-              导出PNG
+              {canvasActive ? '导出PNG' : '返回画布后可导出 PNG'}
             </button>
             <button
               onClick={onExportExcel}
@@ -269,7 +274,7 @@ export function Sidebar({
             </button>
             <button
               onClick={onExportProject}
-              disabled={!hasData}
+              disabled={!canBackup}
               title="把整个工作区（全部场景 / 部门 / 岗位编制 / 职级 / 评分 / 任职记录）另存为一个 .orgproj 文件，可换机、重装、长期归档。注意：它只写文件，不写入下方「历史快照」。"
               className="flex items-center justify-center gap-1.5 w-full px-3 py-1.5 bg-slate-100 text-slate-700 rounded-lg hover:bg-slate-200 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
             >
@@ -283,7 +288,7 @@ export function Sidebar({
             */}
             <button
               onClick={onRestoreProject}
-              title="从 .orgproj 文件恢复整个工作区（会先自动留一份可回退快照）"
+              title="从 .orgproj 文件恢复整个工作区（已有数据先备份为快照）"
               className="flex items-center justify-center gap-1.5 w-full px-3 py-1.5 bg-white text-slate-700 border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors shadow-sm"
             >
               <FolderOpen className="w-3.5 h-3.5" />
@@ -406,7 +411,7 @@ export function Sidebar({
           onClick={onReset}
           className="w-full px-3 py-1.5 bg-white text-slate-600 border border-slate-200 rounded-lg text-xs font-medium hover:bg-slate-50 hover:shadow-md transition-all duration-200"
         >
-          重置数据
+          清空当前场景
         </button>
       </div>
     </div>

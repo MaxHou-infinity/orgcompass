@@ -1,10 +1,12 @@
+import { saveFile } from '../utils/tauri';
 import { Fragment, useMemo, useState } from 'react';
 import { JOB_FAMILY_OPTIONS } from '../utils/managementBenchmarks';
 import { Briefcase, Download, Filter, Plus, UserMinus, X, Check, ChevronRight, ChevronDown, Layers } from 'lucide-react';
 import { SubPageShell } from './SubPageShell';
-import { deriveBoard } from '../utils/boardScope';
-import { buildGapListExcelBytes, buildGapListRows, GAP_LIST_CALIBER, GAP_LIST_FILTER_LABEL, gapListVisibleFilters } from '../utils/gapList';
-import { flattenDeptOptions, findEmployeeDept, findDeptById } from '../utils/departments';
+import { deriveBoard, type BoardPositionRow } from '../utils/boardScope';
+import { buildGapListExcelBytes, buildGapListRows, GAP_LIST_CALIBER, GAP_LIST_FILTER_LABEL, gapListVisibleFilters, summarizeGapList } from '../utils/gapList';
+import { flattenDeptOptions, findDeptById } from '../utils/departments';
+import { indexPlacements } from '../utils/placement';
 import { findPositionlessEmployees } from '../utils/positions';
 import { fmtCost } from '../utils/statusUI';
 import type { Assessment, CompetencyModel, Department, Employee, LevelConfig, Position, PositionAssignment, Scenario } from '../types';
@@ -127,16 +129,16 @@ export function PositionBoardPage(props: PositionBoardPageProps) {
     }
   }, [rows, filter]);
 
+  // 汇总卡和导出使用同一批筛选明细，避免表内外混用全范围统计。
+  const gapRows = useMemo(
+    () => buildGapListRows({ ...board, positions: filteredRows }, scenario.name),
+    [board, filteredRows, scenario.name],
+  );
   const totals = useMemo(() => ({
-    positions: rows.length,
-    headcount: rows.reduce((s, r) => s + (r.headcountStatus === 'configured' ? r.headcount : 0), 0),
-    occupied: rows.reduce((s, r) => s + r.primaryOccupied, 0),
-    pending: rows.reduce((s, r) => s + r.pendingCount, 0),
-    overflow: rows.reduce((s, r) => s + r.overflowCount, 0),
-    unconfigured: rows.filter((r) => r.headcountStatus === 'unconfigured').length,
-    gapCost: Math.round(rows.reduce((s, r) => s + (r.gapCost ?? 0), 0) * 10) / 10,
-    costMissing: rows.filter((r) => r.pendingCount > 0 && r.gapCost === null).length,
-  }), [rows]);
+    ...summarizeGapList(gapRows),
+    headcount: filteredRows.reduce((s, r) => s + (r.headcountStatus === 'configured' ? r.headcount : 0), 0),
+    occupied: filteredRows.reduce((s, r) => s + r.primaryOccupied, 0),
+  }), [filteredRows, gapRows]);
 
   /** 按部门分组（按部门视图）：保持派生的部门顺序 */
   const groups = useMemo(() => {
@@ -166,6 +168,7 @@ export function PositionBoardPage(props: PositionBoardPageProps) {
       pending: list.reduce((s, r) => s + r.pendingCount, 0),
       overflow: list.reduce((s, r) => s + r.overflowCount, 0),
       unconfigured: list.filter((r) => r.headcountStatus === 'unconfigured').length,
+      frozen: list.filter((r) => r.headcountStatus === 'frozen').length,
     })).sort((a, b) => b.rows.length - a.rows.length || a.name.localeCompare(b.name));
   }, [filteredRows]);
 
@@ -185,44 +188,79 @@ export function PositionBoardPage(props: PositionBoardPageProps) {
     return { real, secondary };
   };
 
-  /** 套岗候选人：真人 + 现属部门›岗位（旧实现只显示姓名，用户不知道这人现在在哪） */
-  const candidatesOf = (positionId: string) =>
-    allEmployees
-      .filter((e) => !e.isVirtual && e.positionId !== positionId)
-      .map((e) => {
-        const d = findEmployeeDept(departments, e.id);
-        const cur = e.positionId ? board.positions.find((r) => r.positionId === e.positionId) : undefined;
-        return { employee: e, deptName: d?.name ?? '未入架构', curName: cur?.name ?? '未套岗', sameDept: d?.id === findDeptById(departments, positionId)?.id };
+  // 套岗会跨部门调动，候选人的现岗必须从整棵树读取，不能受当前看板筛选影响。
+  const candidates = useMemo(() => {
+    if (!assignTarget) return [];
+    const index = indexPlacements(departments);
+    const target = index.positions.get(assignTarget);
+    if (!target) return [];
+    return allEmployees
+      .filter((e) => !e.isVirtual && e.positionId !== assignTarget)
+      .map((employee) => {
+        const deptId = index.employees.get(employee.id)?.[0]?.departmentId;
+        const current = employee.positionId ? index.positions.get(employee.positionId) : undefined;
+        return {
+          employee,
+          deptName: deptId ? index.departments.get(deptId)?.name : '未入架构',
+          curName: current && current.status !== 'archived' ? current.name : '未套岗',
+          sameDept: deptId === target.departmentId,
+        };
       })
-      .sort((a, b) => Number(b.sameDept) - Number(a.sameDept) || a.employee.name.localeCompare(b.employee.name));
+      .sort((a, b) => Number(b.sameDept) - Number(a.sameDept) || a.employee.name.localeCompare(b.employee.name, 'zh-CN'));
+  }, [assignTarget, departments, allEmployees]);
+
+  const assignmentButton = (row: BoardPositionRow) => (
+    <button
+      onClick={() => setAssignTarget(assignTarget === row.positionId ? null : row.positionId)}
+      aria-expanded={assignTarget === row.positionId}
+      className="px-2 py-0.5 rounded-md text-xs text-indigo-700 bg-indigo-50 hover:bg-indigo-100"
+      title="把员工调到本岗位，同时更改所属部门"
+    >套岗</button>
+  );
+
+  const assignmentPanel = (row: BoardPositionRow) => assignTarget === row.positionId && (
+    <tr className="bg-indigo-50/30" data-assign-row={row.positionId}>
+      <td colSpan={7} className="px-3 py-2">
+        <div className="flex flex-wrap items-start gap-3">
+          <div className="flex-1 min-w-[280px] text-xs text-slate-600 max-h-40 overflow-y-auto rounded-lg border border-indigo-100 bg-white py-0.5">
+            {candidates.length === 0 && <div className="px-2 py-1">没有可调入的员工</div>}
+            {candidates.map((c) => (
+              <button
+                key={c.employee.id}
+                onClick={() => { onAssignEmployee(c.employee.id, row.positionId); setAssignTarget(null); }}
+                className="w-full text-left px-2 py-1 hover:bg-indigo-50 flex items-center gap-2 break-all"
+                data-candidate={c.employee.id}
+              >
+                <span className="text-slate-800">{c.employee.name}（{c.employee.employeeId}）</span>
+                <span className="ml-auto">
+                  现属 {c.deptName} › {c.curName}
+                  {c.sameDept && <span className="ml-1 text-amber-700">同部门</span>}
+                </span>
+              </button>
+            ))}
+          </div>
+          <div className="flex-1 min-w-[220px] text-xs text-slate-600 leading-relaxed break-all">
+            <p>选中员工后，会将其从原部门调入<strong>{row.deptPath} › {row.name}</strong>。</p>
+            <p>当前在岗：{occupantsOf(row.positionId).real.join('、') || '无'}</p>
+            <button onClick={() => setAssignTarget(null)} className="mt-1 hover:underline">收起</button>
+          </div>
+        </div>
+      </td>
+    </tr>
+  );
 
   const exportExcel = async () => {
     setExporting(true);
     try {
-      // 与缺口清单同一套行构造：把**筛选后**的岗位注入 board，界面与导出必然一致
-      const rowsForExport = buildGapListRows({ ...board, positions: filteredRows }, scenario.name);
       const bytes = await buildGapListExcelBytes({
-        rows: rowsForExport, summary: {
-          positionCount: rowsForExport.length,
-          pendingTotal: totals.pending,
-          overflowTotal: totals.overflow,
-          netTotal: totals.pending - totals.overflow,
-          pendingPositions: filteredRows.filter((r) => r.pendingCount > 0).length,
-          overflowPositions: filteredRows.filter((r) => r.overflowCount > 0).length,
-          frozenPositions: filteredRows.filter((r) => r.headcountStatus === 'frozen').length,
-          unconfiguredPositions: filteredRows.filter((r) => r.headcountStatus === 'unconfigured').length,
-          knownCostTotal: totals.gapCost,
-          knownCostPositions: filteredRows.filter((r) => r.gapCost !== null).length,
-          costMissingPositions: totals.costMissing,
-          costPartial: totals.costMissing > 0,
-        },
+        rows: gapRows,
+        summary: totals,
         meta: {
           projectName: props.projectName, scenarioName: scenario.name,
           scopeLabel: board.scopeLabel, filterLabel: GAP_LIST_FILTER_LABEL[filter],
           generatedAt: new Date().toLocaleString('zh-CN'),
         },
       });
-      const { saveFile } = await import('../utils/tauri');
       const ok = await saveFile(`岗位与编制_${scenario.name}.xlsx`, bytes,
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
       onToast(ok ? '已导出岗位与编制清单' : '已取消导出');
@@ -330,14 +368,14 @@ export function PositionBoardPage(props: PositionBoardPageProps) {
       </div>
 
       {/* 汇总条 */}
-      <div className="grid grid-cols-3 min-[900px]:grid-cols-6 gap-2 pb-3">
+      <div role="group" aria-label="筛选结果汇总" className="grid grid-cols-3 min-[900px]:grid-cols-6 gap-2 pb-3">
         {[
-          { k: '岗位', v: totals.positions, cls: 'text-slate-700' },
+          { k: '岗位', v: totals.positionCount, cls: 'text-slate-700' },
           { k: '编制合计', v: totals.headcount, cls: 'text-slate-700' },
           { k: '在岗合计', v: totals.occupied, cls: 'text-indigo-600' },
-          { k: '待补人数', v: totals.pending, cls: 'text-amber-600' },
-          { k: '超额人数', v: totals.overflow, cls: 'text-red-600' },
-          { k: '未配置编制', v: totals.unconfigured, cls: 'text-slate-500' },
+          { k: '待补人数', v: totals.pendingTotal, cls: 'text-amber-600' },
+          { k: '超额人数', v: totals.overflowTotal, cls: 'text-red-600' },
+          { k: '未配置编制', v: totals.unconfiguredPositions, cls: 'text-slate-500' },
         ].map((c) => (
           <div key={c.k} className="rounded-xl border border-slate-200 bg-white px-3 py-2">
             <div className="text-xs text-slate-500">{c.k}</div>
@@ -371,16 +409,16 @@ export function PositionBoardPage(props: PositionBoardPageProps) {
 
       {/* 表格 */}
       <div className="flex-1 min-h-0 overflow-auto rounded-xl border border-slate-200 bg-white">
-        <table className="w-full text-xs border-collapse">
-          <thead className="sticky top-0 bg-slate-50 z-10">
-            <tr className="text-slate-500">
-              <th className="text-left px-3 py-2 font-medium">{view === 'dept' ? '部门 / 岗位' : '岗位'}</th>
-              <th className="text-left px-2 py-2 font-medium w-32">职级带宽</th>
-              <th className="text-right px-2 py-2 font-medium w-20">编制</th>
-              <th className="text-right px-2 py-2 font-medium w-16">在岗</th>
-              <th className="text-left px-2 py-2 font-medium w-20">缺口</th>
+        <table className="w-full min-w-[648px] table-fixed text-xs border-collapse">
+          <thead className="sticky top-0 bg-slate-50 z-10 whitespace-nowrap">
+            <tr className="text-slate-600">
+              <th className="text-left px-3 py-2 font-medium w-[24%]">{view === 'dept' ? '部门 / 岗位' : '岗位'}</th>
+              <th className="text-left px-2 py-2 font-medium w-[13%]">职级带宽</th>
+              <th className="text-right px-2 py-2 font-medium w-[72px]">编制</th>
+              <th className="text-right px-2 py-2 font-medium w-11">在岗</th>
+              <th className="text-left px-2 py-2 font-medium w-[72px]">缺口</th>
               <th className="text-left px-3 py-2 font-medium">在岗人员</th>
-              <th className="text-right px-3 py-2 font-medium w-56">操作</th>
+              <th className="sticky right-0 bg-slate-50 text-right px-3 py-2 font-medium w-[148px]">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -483,12 +521,13 @@ export function PositionBoardPage(props: PositionBoardPageProps) {
                         if (next.has(g.deptId)) next.delete(g.deptId); else next.add(g.deptId);
                         return next;
                       })}
-                      className="flex items-center gap-1.5 text-slate-600 hover:text-indigo-600 font-medium"
+                      aria-expanded={!collapsed.has(g.deptId)}
+                      className="flex max-w-full items-center gap-1.5 text-slate-600 hover:text-indigo-600 font-medium"
                     >
                       {collapsed.has(g.deptId) ? <ChevronRight className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
                       <span className="truncate max-w-[220px]" title={g.deptPath}>{g.deptPath.split(' / ').slice(-1)[0]}</span>
                       <span className="text-xs font-normal text-slate-500 truncate" title={g.deptPath}>{g.deptPath}</span>
-                      <span className="text-xs font-normal text-slate-500">· {g.rows.length} 个岗位</span>
+                      <span className="text-xs font-normal text-slate-500 shrink-0">· {g.rows.length} 个岗位</span>
                     </button>
                   </td>
                 </tr>
@@ -505,20 +544,20 @@ export function PositionBoardPage(props: PositionBoardPageProps) {
                             表格行高变成 35/45 参差（Chromium 实测）。
                           */}
                           <div className="flex items-center gap-2">
-                            <span className="text-slate-800 truncate max-w-[240px]" title={r.name}>{r.name}</span>
+                            <span className="text-slate-800 truncate" title={r.name}>{r.name}</span>
                             {editing ? null : (
                               <button onClick={() => onLocateDept?.(r.departmentId)} className="shrink-0 text-xs text-slate-500 hover:text-indigo-600" title="在画布中定位该部门">定位</button>
                             )}
                           </div>
                         </td>
-                        <td className="px-2 py-1.5 text-slate-500 whitespace-nowrap">{bandLabel(r)}</td>
+                        <td className="px-2 py-1.5 text-slate-600 truncate" title={bandLabel(r)}>{bandLabel(r)}</td>
                         <td className="px-2 py-1.5 text-right">{headcountCell(r.departmentId, r.positionId, r.headcount, r.headcountStatus)}</td>
                         <td className="px-2 py-1.5 text-right tabular-nums text-slate-700 whitespace-nowrap">{r.primaryOccupied}</td>
                         <td className="px-2 py-1.5 whitespace-nowrap">{gapCell(r)}</td>
                         <td className="px-3 py-1.5 text-slate-600">
                           {occ.real.length === 0 && occ.secondary.length === 0 ? <span className="text-slate-500">—</span> : (
                             <span
-                              className="block truncate max-w-[260px]"
+                              className="block truncate"
                               title={`${occ.real.join('、')}${occ.secondary.length > 0 ? `（兼：${occ.secondary.join('、')}）` : ''}`}
                             >
                               {occ.real.join('、')}
@@ -526,9 +565,8 @@ export function PositionBoardPage(props: PositionBoardPageProps) {
                             </span>
                           )}
                         </td>
-                        <td className="px-3 py-1.5 text-right whitespace-nowrap">
-                          <button onClick={() => setAssignTarget(assignTarget === r.positionId ? null : r.positionId)}
-                            className="px-2 py-0.5 rounded-md text-xs text-indigo-600 bg-indigo-50 hover:bg-indigo-100" title="把某员工调到本岗位（会同时改所属部门）">套岗</button>
+                        <td className="sticky right-0 bg-white px-2 py-1.5 text-right whitespace-nowrap">
+                          {assignmentButton(r)}
                           <button onClick={() => setEditTarget(editing ? null : { positionId: r.positionId, draft: draftOf(r.departmentId, findDeptById(departments, r.departmentId)?.positions?.find((p) => p.id === r.positionId) ?? ({ id: r.positionId, departmentId: r.departmentId, name: r.name, headcount: r.headcount, status: r.status, createdAt: '', updatedAt: '' } as Position)) })}
                             className="ml-1 px-2 py-0.5 rounded-md text-xs text-slate-600 bg-slate-100 hover:bg-slate-200">编辑</button>
                           <button onClick={() => onArchivePosition(r.departmentId, r.positionId)}
@@ -583,37 +621,7 @@ export function PositionBoardPage(props: PositionBoardPageProps) {
                           </td>
                         </tr>
                       )}
-                      {assignTarget === r.positionId && (
-                        <tr className="bg-indigo-50/30" data-assign-row={r.positionId}>
-                          <td colSpan={7} className="px-3 py-2">
-                            <div className="flex items-start gap-3">
-                              <div className="text-xs text-slate-500 max-h-40 overflow-y-auto rounded-lg border border-indigo-100 bg-white py-0.5 min-w-[280px]">
-                                {candidatesOf(r.positionId).length === 0 && <div className="px-2 py-1 text-slate-500">没有可调入的员工</div>}
-                                {candidatesOf(r.positionId).map((c) => (
-                                  <button
-                                    key={c.employee.id}
-                                    onClick={() => { onAssignEmployee(c.employee.id, r.positionId); setAssignTarget(null); }}
-                                    className="w-full text-left px-2 py-1 hover:bg-indigo-50 flex items-center gap-2"
-                                    data-candidate={c.employee.id}
-                                  >
-                                    <span className="text-slate-700">{c.employee.name}</span>
-                                    <span className="text-slate-500">（{c.employee.employeeId}）</span>
-                                    <span className="ml-auto text-xs text-slate-500">
-                                      现属 {c.deptName} › {c.curName}
-                                      {c.sameDept && <span className="ml-1 text-amber-600">同部门</span>}
-                                    </span>
-                                  </button>
-                                ))}
-                              </div>
-                              <div className="text-xs text-slate-500 leading-relaxed">
-                                <p>「套岗」= 把该员工**调入本岗位所在部门**（从原部门移除）。</p>
-                                <p>当前在岗：{occ.real.length ? occ.real.join('、') : '无'}</p>
-                                <button onClick={() => setAssignTarget(null)} className="mt-1 text-slate-500 hover:underline">收起</button>
-                              </div>
-                            </div>
-                          </td>
-                        </tr>
-                      )}
+                      {assignmentPanel(r)}
                     </Fragment>
                   );
                 })}
@@ -631,10 +639,11 @@ export function PositionBoardPage(props: PositionBoardPageProps) {
                         if (next.has(g.name)) next.delete(g.name); else next.add(g.name);
                         return next;
                       })}
-                      className="flex items-center gap-1.5 text-slate-800 hover:text-indigo-600"
+                      aria-expanded={expandedNames.has(g.name)}
+                      className="flex flex-wrap max-w-full items-center gap-1.5 text-slate-800 hover:text-indigo-600"
                     >
                       {expandedNames.has(g.name) ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-                      {g.name}
+                      <span className="truncate max-w-[calc(100%-1.5rem)]" title={g.name}>{g.name}</span>
                       {g.deptCount > 1 && (
                         <span className="text-xs px-1.5 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 flex items-center gap-0.5" title={`同名岗位分布在 ${g.deptCount} 个部门，各自独立编制与在岗`}>
                           <Layers className="w-3 h-3" />分布在 {g.deptCount} 个部门
@@ -646,31 +655,34 @@ export function PositionBoardPage(props: PositionBoardPageProps) {
                   <td className="px-2 py-2 text-right tabular-nums text-slate-700">{g.unconfigured > 0 ? <span className="text-slate-500" title={`${g.unconfigured} 个部门未配置编制`}>—</span> : g.headcount}</td>
                   <td className="px-2 py-2 text-right tabular-nums text-slate-700">{g.occupied}</td>
                   <td className="px-2 py-2">
-                    {g.pending > 0 ? <span className="text-xs font-medium text-amber-600">缺 {g.pending}</span>
-                      : g.overflow > 0 ? <span className="text-xs font-medium text-red-600">超 {g.overflow}</span>
-                      : g.unconfigured === g.rows.length ? <span className="text-xs text-slate-500">未配编制</span>
-                      : <span className="text-xs font-medium text-emerald-600">满编</span>}
+                    {g.pending > 0 && <div className="font-medium text-amber-700">缺 {g.pending}</div>}
+                    {g.overflow > 0 && <div className="font-medium text-red-600">超 {g.overflow}</div>}
+                    {g.unconfigured > 0 && <div className="text-slate-600">未配编制</div>}
+                    {g.frozen > 0 && <div className="text-slate-600">冻结</div>}
+                    {!g.pending && !g.overflow && !g.unconfigured && !g.frozen && <span className="font-medium text-emerald-700">满编</span>}
                   </td>
                   <td className="px-3 py-2 text-slate-500 text-xs">合计 {g.rows.length} 个岗位实体</td>
-                  <td className="px-3 py-2 text-right text-xs text-slate-500">展开后可在各部门行内改编制 / 套岗</td>
+                  <td className="sticky right-0 bg-white px-2 py-2 text-right text-xs text-slate-600">展开后改编制 / 套岗</td>
                 </tr>
                 {expandedNames.has(g.name) && g.rows.map((r) => (
-                  <tr key={`${g.name}-${r.positionId}`} data-subrow={r.positionId} className="border-t border-slate-100 bg-slate-50/40">
-                    <td className="px-3 py-1.5 pl-8 text-slate-600">{r.deptPath}</td>
-                    <td className="px-2 py-1.5 text-slate-500 whitespace-nowrap">{bandLabel(r)}</td>
-                    <td className="px-2 py-1.5 text-right">{headcountCell(r.departmentId, r.positionId, r.headcount, r.headcountStatus)}</td>
-                    <td className="px-2 py-1.5 text-right tabular-nums text-slate-700 whitespace-nowrap">{r.primaryOccupied}</td>
-                    <td className="px-2 py-1.5 whitespace-nowrap">{gapCell(r)}</td>
-                    <td className="px-3 py-1.5 text-slate-600">
-                      {occupantsOf(r.positionId).real.join('、') || <span className="text-slate-500">—</span>}
-                    </td>
-                    <td className="px-3 py-1.5 text-right whitespace-nowrap">
-                      <button onClick={() => setAssignTarget(assignTarget === r.positionId ? null : r.positionId)}
-                        className="px-2 py-0.5 rounded-md text-xs text-indigo-600 bg-indigo-50 hover:bg-indigo-100">套岗</button>
-                      <button onClick={() => onArchivePosition(r.departmentId, r.positionId)}
-                        className="ml-1 px-2 py-0.5 rounded-md text-xs text-red-600 bg-red-50 hover:bg-red-100">删除</button>
-                    </td>
-                  </tr>
+                  <Fragment key={r.positionId}>
+                    <tr data-subrow={r.positionId} className="border-t border-slate-100 bg-slate-50/40">
+                      <td className="px-3 py-1.5 pl-8 text-slate-600 break-all">{r.deptPath}</td>
+                      <td className="px-2 py-1.5 text-slate-600 truncate" title={bandLabel(r)}>{bandLabel(r)}</td>
+                      <td className="px-2 py-1.5 text-right">{headcountCell(r.departmentId, r.positionId, r.headcount, r.headcountStatus)}</td>
+                      <td className="px-2 py-1.5 text-right tabular-nums text-slate-700 whitespace-nowrap">{r.primaryOccupied}</td>
+                      <td className="px-2 py-1.5 whitespace-nowrap">{gapCell(r)}</td>
+                      <td className="px-3 py-1.5 text-slate-600 break-all">
+                        {occupantsOf(r.positionId).real.join('、') || <span className="text-slate-500">—</span>}
+                      </td>
+                      <td className="sticky right-0 bg-slate-50 px-2 py-1.5 text-right whitespace-nowrap">
+                        {assignmentButton(r)}
+                        <button onClick={() => onArchivePosition(r.departmentId, r.positionId)}
+                          className="ml-1 px-2 py-0.5 rounded-md text-xs text-red-600 bg-red-50 hover:bg-red-100">删除</button>
+                      </td>
+                    </tr>
+                    {assignmentPanel(r)}
+                  </Fragment>
                 ))}
               </Fragment>
             ))}
@@ -680,8 +692,8 @@ export function PositionBoardPage(props: PositionBoardPageProps) {
 
       <details className="pt-2 text-xs text-slate-500 leading-relaxed"><summary className="cursor-pointer font-medium">口径说明与成本依据</summary><p>
         {GAP_LIST_CALIBER}
-        {totals.costMissing > 0 && ` 另有 ${totals.costMissing} 个待补岗位无法估算成本。`}
-        已知缺口成本 {fmtCost(totals.gapCost)} 万元/月（仅含可估算部分）。
+        {totals.costMissingPositions > 0 && ` 另有 ${totals.costMissingPositions} 个待补岗位无法估算成本。`}
+        已知缺口成本 {fmtCost(totals.knownCostTotal)}（仅含可估算部分）。
       </p></details>
     </SubPageShell>
   );

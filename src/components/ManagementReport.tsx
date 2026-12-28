@@ -1,3 +1,4 @@
+import { saveFile } from '../utils/tauri';
 import type { HealthThresholds } from '../utils/healthThresholds';
 import { useDialogFocus } from '../utils/useDialogFocus';
 import { exportCanvas } from '../utils/exportCanvas';
@@ -7,11 +8,12 @@ import { Scenario, LevelConfig } from '../types';
 import {
   computeScenarioDiff,
   computeScenarioTotals,
+  summarizeRatingChanges,
   DeptDiff,
   PersonnelChange,
   ScenarioDiffResult,
 } from '../utils/scenarioDiff';
-import { HEALTH_STATUS_LABEL, HealthStatus, METRIC_CALIBER_NOTES, getHealthThresholds, DEFAULT_HEALTH_THRESHOLDS } from '../utils/analytics';
+import { HEALTH_STATUS_LABEL, METRIC_CALIBER_NOTES, getHealthThresholds, DEFAULT_HEALTH_THRESHOLDS } from '../utils/analytics';
 import {
   buildGapListRows,
   summarizeGapList,
@@ -20,7 +22,7 @@ import {
 } from '../utils/gapList';
 import { deriveBoard } from '../utils/boardScope';
 import type { CompetencySummary } from '../utils/competency';
-import { STATUS_STYLE, fmt, fmtCost, formatGapCostSide, formatGapCostDelta } from '../utils/statusUI';
+import { STATUS_STYLE, fmt, fmtMetric, fmtCost, formatMonthlyCostSide, formatGapCostSide, formatGapCostDelta } from '../utils/statusUI';
 import { APP_VERSION } from '../version';
 
 interface ManagementReportProps {
@@ -38,6 +40,12 @@ interface ManagementReportProps {
 }
 
 const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+/** 只缩短建议文件名，不裁剪正文和表格中的场景名。 */
+function reportFileName(baseline: string, target: string, ext: 'png' | 'xlsx') {
+  const part = (name: string) => Array.from(name.replace(/\.xlsx?$/i, '').replace(/[\\/:*?"<>|]/g, '_')).slice(0, 28).join('');
+  return `管理层报告-${part(baseline)}-vs-${part(target)}.${ext}`;
+}
 
 function fmtTime(iso: string | null | undefined): string {
   if (!iso) return '—';
@@ -63,8 +71,6 @@ const PERSON_LABEL: Record<PersonnelChange['type'], string> = {
   removed: '移除',
 };
 
-const STATUS_RANK: Record<HealthStatus, number> = { nodata: -1, healthy: 0, warn: 1, danger: 2 };
-
 /** 3~5 条「关键变化」自动摘录（按差异幅度/结构变化/灯号变化排序；只陈述事实，不评判优劣） */
 function buildHighlights(diff: ScenarioDiffResult): string[] {
   const out: string[] = [];
@@ -78,7 +84,7 @@ function buildHighlights(diff: ScenarioDiffResult): string[] {
     .sort((a, b) => Math.abs(b.delta ?? 0) - Math.abs(a.delta ?? 0));
   for (const m of byAbs.slice(0, 2)) {
     if (m.delta !== null && m.delta !== 0) {
-      out.push(`指标「${m.label}」由 ${fmt(m.baseline, m.unit)} → ${fmt(m.target, m.unit)}（Δ ${m.delta > 0 ? '+' : ''}${m.delta}${m.unit}）`);
+      out.push(`指标「${m.label}」由 ${fmtMetric(m.baseline, m.unit)} → ${fmtMetric(m.target, m.unit)}（Δ ${m.delta > 0 ? '+' : ''}${m.delta}${m.unit}）`);
     }
   }
   const structural = diff.departmentDiffs.filter(
@@ -154,7 +160,7 @@ export async function buildDiffExcelBytes(
     编制Δ: d.delta.headcount ?? '',
     实际Δ: d.delta.actual ?? '',
     缺口Δ: d.delta.gap ?? '',
-    缺口成本Δ: d.delta.gapCost ?? '',
+    '缺口成本Δ(万元/月)': d.delta.gapCost ?? '',
   }));
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(deptRows), '部门差异');
 
@@ -164,8 +170,8 @@ export async function buildDiffExcelBytes(
     类型: PERSON_LABEL[p.type],
     原部门: p.fromDeptName ?? '',
     新部门: p.toDeptName ?? '',
-    原负责人: p.fromLeaderName ?? '',
-    新负责人: p.toLeaderName ?? '',
+    原直接上级: p.fromLeaderName ?? '',
+    新直接上级: p.toLeaderName ?? '',
     兼岗: p.isVirtual ? '是' : '否',
   }));
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(personRows), '人员调动');
@@ -173,12 +179,13 @@ export async function buildDiffExcelBytes(
   const bT = computeScenarioTotals(baseline);
   const tT = computeScenarioTotals(target);
   const summaryRows = [
-    { 项目: projectName, 基线场景: baseline.name, 目标场景: target.name, 口径: '差异 = 目标 − 基线；无数据/不可比按缺失呈现，不做 0 计算' },
+    { 项目: projectName, 基线场景: baseline.name, 目标场景: target.name, 口径: '差异 = 目标 − 基线；总人数按架构内真人去重，缺口仅统计编制覆盖范围。成本缺失时只展示已知小计，不计算差额' },
     { 项: '总编制', 基线: bT.totalHeadcount ?? '未配置', 目标: tT.totalHeadcount ?? '未配置', Δ: diff.totals.headcountDelta ?? '无数据/不可比' },
     { 项: '总人数', 基线: bT.totalEmployees, 目标: tT.totalEmployees, Δ: tT.totalEmployees - bT.totalEmployees },
     { 项: '总缺口', 基线: bT.totalGap ?? '未配置', 目标: tT.totalGap ?? '未配置', Δ: diff.totals.gapDelta ?? '无数据/不可比' },
-    { 项: '月人力成本(w)', 基线: bT.totalCost, 目标: tT.totalCost, Δ: diff.totals.costDelta },
-    { 项: '缺口成本(w)', 基线: formatGapCostSide(bT), 目标: formatGapCostSide(tT), Δ: diff.totals.gapCostDelta === null ? '无数据/不可比' : diff.totals.gapCostDelta },
+    { 项: '月人力成本(万元/月)', 基线: bT.totalCost ?? formatMonthlyCostSide(bT),
+      目标: tT.totalCost ?? formatMonthlyCostSide(tT), Δ: diff.totals.costDelta ?? '无数据/不可比' },
+    { 项: '缺口成本(万元/月)', 基线: formatGapCostSide(bT), 目标: formatGapCostSide(tT), Δ: diff.totals.gapCostDelta === null ? '无数据/不可比' : diff.totals.gapCostDelta },
   ];
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summaryRows), '缺口与成本汇总');
 
@@ -237,7 +244,7 @@ export function ManagementReport({
       assessments: open ? target.assessments ?? [] : [],
       competencyModel: target.competencyModel ?? { dimensions: [] },
       positionAssignments: open ? target.positionAssignments ?? [] : [],
-      levelConfigs: open ? levelConfigs : [],
+      levelConfigs: open ? target.levelConfigs ?? levelConfigs : [],
       competencySummaries: emptySummaries,
       matchStates: [],
       scopeDeptId: null,
@@ -264,8 +271,13 @@ export function ManagementReport({
   const bT = computeScenarioTotals(baseline);
   const tT = computeScenarioTotals(target);
 
-  const handlePrint = () => {
-    window.print();
+  const handlePrint = async () => {
+    try {
+      // macOS 的 Tauri 窗口返回 Promise，浏览器同步返回。
+      await window.print();
+    } catch {
+      onToast('无法打开打印窗口，请检查应用的打印权限');
+    }
   };
 
   const handleExportPng = async () => {
@@ -277,8 +289,7 @@ export function ManagementReport({
       const binary = atob(base64);
       const bytes = new Uint8Array(binary.length);
       for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-      const { saveFile } = await import('../utils/tauri');
-      const ok = await saveFile(`管理层报告-${baseline.name}-vs-${target.name}.png`, bytes, 'image/png');
+      const ok = await saveFile(reportFileName(baseline.name, target.name, 'png'), bytes, 'image/png');
       onToast(ok ? 'PNG 已导出' : '已取消导出');
     } catch (error) {
       console.error('导出管理层报告PNG失败:', error);
@@ -289,9 +300,8 @@ export function ManagementReport({
   const handleExportExcel = async () => {
     try {
       const bytes = await buildDiffExcelBytes(projectName, baseline, target, diff, gapRows);
-      const { saveFile } = await import('../utils/tauri');
       const ok = await saveFile(
-        `管理层报告-${baseline.name}-vs-${target.name}.xlsx`,
+        reportFileName(baseline.name, target.name, 'xlsx'),
         bytes,
         XLSX_MIME,
       );
@@ -305,21 +315,21 @@ export function ManagementReport({
   return (
     <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="管理层报告" tabIndex={-1} className="fixed inset-0 z-[95] bg-white/95 backdrop-blur-lg overflow-y-auto">
       {/* 顶部工具条（打印时隐藏） */}
-      <div className="sticky top-0 z-10 bg-white/80 backdrop-blur border-b border-slate-100 px-6 py-3 flex items-center justify-between no-print">
-        <div className="flex items-center gap-3">
+      <div className="sticky top-0 z-10 bg-white/80 backdrop-blur border-b border-slate-100 px-6 py-3 flex flex-wrap items-center gap-2 justify-between no-print">
+        <div className="flex min-w-[12rem] flex-1 items-center gap-3">
           <button
             onClick={onClose}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm text-slate-600 hover:bg-slate-100 transition-colors"
+            className="flex shrink-0 items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm text-slate-600 hover:bg-slate-100 transition-colors"
           >
             <ArrowLeft className="w-4 h-4" />
             返回编辑
           </button>
-          <span className="text-sm font-semibold text-slate-800">管理层报告</span>
-          <span className="text-xs text-slate-500">
+          <span className="shrink-0 text-sm font-semibold text-slate-800">管理层报告</span>
+          <span className="truncate text-xs text-slate-500" title={`${baseline.name} vs ${target.name}`}>
             {baseline.name} vs {target.name}
           </span>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             onClick={handleExportExcel}
             className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 transition-colors"
@@ -345,7 +355,7 @@ export function ManagementReport({
       </div>
 
       {/* 报告正文 */}
-      <div ref={reportRef} className="max-w-5xl mx-auto px-6 py-8 space-y-8 bg-white">
+      <div ref={reportRef} data-print-report="" className="max-w-5xl mx-auto px-6 py-8 space-y-8 bg-white [overflow-wrap:anywhere]">
         {/* ① 报告头（含场景 updatedAt 快照时间戳） */}
         <header className="border-b-2 border-slate-900 pb-4">
           <h1 className="text-2xl font-bold text-slate-900">组织调整管理层报告 · 场景差异</h1>
@@ -382,11 +392,7 @@ export function ManagementReport({
               <div className="rounded-xl border border-slate-200 p-3">
                 <div className="text-xs text-slate-500">指标灯号变化</div>
                 <div className="text-xl font-bold text-slate-800">
-                  {
-                    diff.metrics.filter(
-                      (m) => m.comparable && m.baselineStatus && m.targetStatus && STATUS_RANK[m.targetStatus] < STATUS_RANK[m.baselineStatus],
-                    ).length
-                  }改善
+                  {summarizeRatingChanges(diff.metrics).improved} 项改善
                 </div>
               </div>
               <div className="rounded-xl border border-slate-200 p-3">
@@ -416,8 +422,9 @@ export function ManagementReport({
                 onChange={(e) => setNotes(e.target.value)}
                 rows={4}
                 placeholder="（在此填写建议动作，如：建议对新增的 XX 部门补充负责人任命 / 缺口部门优先补齐关键岗位…）"
-                className="w-full rounded-xl border border-slate-200 p-3 text-sm focus-ring resize-y"
+                className="w-full rounded-xl border border-slate-200 p-3 text-sm focus-ring resize-y no-print"
               />
+              <p className="hidden print:block whitespace-pre-wrap break-words text-sm">{notes || "—"}</p>
             </div>
           </div>
         </section>
@@ -431,11 +438,11 @@ export function ManagementReport({
                 <div className="text-xs text-slate-500">{m.label}</div>
                 <div className="mt-1 flex items-baseline justify-between">
                   <span className={`text-xl font-bold tabular-nums ${m.baselineStatus ? STATUS_STYLE[m.baselineStatus].text : 'text-slate-500'}`}>
-                    {fmt(m.baseline, m.unit)}
+                    {fmtMetric(m.baseline, m.unit)}
                   </span>
                   <span className="text-slate-300 text-xs">→</span>
                   <span className={`text-xl font-bold tabular-nums text-right ${m.targetStatus ? STATUS_STYLE[m.targetStatus].text : 'text-slate-500'}`}>
-                    {fmt(m.target, m.unit)}
+                    {fmtMetric(m.target, m.unit)}
                   </span>
                 </div>
                 <div className="mt-1 text-xs">
@@ -444,7 +451,7 @@ export function ManagementReport({
                       <span className="text-slate-500">Δ —</span>
                     ) : (
                       <span className={`font-medium ${m.delta > 0 ? 'text-sky-600' : m.delta < 0 ? 'text-slate-500' : 'text-slate-500'}`}>
-                        Δ {m.delta > 0 ? '↑' : m.delta < 0 ? '↓' : '—'} {fmt(Math.abs(m.delta), m.unit)}
+                        Δ {m.delta > 0 ? '↑' : m.delta < 0 ? '↓' : '—'} {fmtMetric(Math.abs(m.delta), m.unit)}
                       </span>
                     )
                   ) : (
@@ -499,7 +506,7 @@ export function ManagementReport({
                   <th className="text-right py-2 font-medium">编制</th>
                   <th className="text-right py-2 font-medium">实际</th>
                   <th className="text-right py-2 font-medium">缺口</th>
-                  <th className="text-right py-2 font-medium">缺口成本</th>
+                  <th className="text-right py-2 font-medium">缺口成本<br />（万元/月）</th>
                 </tr>
               </thead>
               <tbody>
@@ -546,13 +553,13 @@ export function ManagementReport({
                         )}
                       </td>
                       <td className="py-2 text-right tabular-nums text-slate-700">
-                        {fmtCost(d.baseline?.gapCost ?? null)} → {fmtCost(d.target?.gapCost ?? null)}
+                        {fmt(d.baseline?.gapCost ?? null)} → {fmt(d.target?.gapCost ?? null)}
                         {d.delta.gapCost === null ? (
                           <span className="block text-xs text-slate-500">无数据/不可比</span>
                         ) : (
                           <span className="block text-xs text-slate-500">
                             Δ {d.delta.gapCost > 0 ? '+' : ''}
-                            {d.delta.gapCost}w
+                            {d.delta.gapCost}
                           </span>
                         )}
                       </td>
@@ -591,12 +598,12 @@ export function ManagementReport({
                     <td className="py-2 text-slate-700">{p.name}</td>
                     <td className="py-2 text-slate-500">{p.employeeId}</td>
                     <td className="py-2 text-slate-600">
-                      {p.type === 'moved-dept' || p.type === 'removed' ? (p.fromDeptName ?? '未入架构') : '—'}
-                      {p.type === 'moved-reporting' ? (p.fromLeaderName ?? '—') : ''}
+                      {p.type === 'moved-reporting' ? (p.fromLeaderName ?? '—')
+                        : p.type === 'added' ? '—' : (p.fromDeptName ?? '未入架构')}
                     </td>
                     <td className="py-2 text-slate-600">
-                      {p.type === 'moved-dept' || p.type === 'added' ? (p.toDeptName ?? '未入架构') : '—'}
-                      {p.type === 'moved-reporting' ? (p.toLeaderName ?? '—') : ''}
+                      {p.type === 'moved-reporting' ? (p.toLeaderName ?? '—')
+                        : p.type === 'removed' ? '—' : (p.toDeptName ?? '未入架构')}
                     </td>
                     <td className="py-2 text-slate-500 text-xs">
                       {p.isVirtual ? '兼岗' : ''}
@@ -645,12 +652,12 @@ export function ManagementReport({
             <div className="rounded-2xl border border-slate-100 shadow-soft p-4">
               <div className="text-xs text-slate-500">月人力成本</div>
               <div className="text-xl font-bold tabular-nums text-slate-800">
-                {fmtCost(bT.totalCost)} → {fmtCost(tT.totalCost)}
+                {formatMonthlyCostSide(bT)} → {formatMonthlyCostSide(tT)}
               </div>
               <div className="text-xs text-slate-500">
                 {diff.totals.costDelta === null
                   ? '无数据/不可比'
-                  : `Δ ${diff.totals.costDelta > 0 ? '+' : ''}${diff.totals.costDelta}w`}
+                  : `Δ ${diff.totals.costDelta > 0 ? '+' : ''}${fmtCost(diff.totals.costDelta)}`}
               </div>
             </div>
             <div className="rounded-2xl border border-slate-100 shadow-soft p-4">
@@ -674,7 +681,7 @@ export function ManagementReport({
               <span className="text-red-600">超额 {gapSummary.overflowTotal} 人 · {gapSummary.overflowPositions} 个岗位</span>
               <span className="text-slate-600">净额 {gapSummary.netTotal}（仅补充，不用超编抵消待补）</span>
               <span className="text-slate-600">
-                已知缺口成本 {fmtCost(gapSummary.knownCostTotal)} 万元/月
+                已知缺口成本 {fmtCost(gapSummary.knownCostTotal)}
                 {gapSummary.costPartial ? `（已知部分；${gapSummary.costMissingPositions} 个待补岗位无法估算）` : ''}
               </span>
               <span className="text-slate-500">冻结 {gapSummary.frozenPositions} · 未配置编制 {gapSummary.unconfiguredPositions}</span>
@@ -711,7 +718,7 @@ export function ManagementReport({
                     <td className="py-2 text-right text-slate-600 tabular-nums">
                       {r.gapCost === null
                         ? (r.pendingCount > 0 ? <span className="text-amber-600 text-xs">无法估算</span> : '—')
-                        : fmtCost(r.gapCost)}
+                        : fmt(r.gapCost)}
                     </td>
                   </tr>
                 ))}
@@ -730,10 +737,15 @@ export function ManagementReport({
           <h2 className="text-base font-bold text-slate-900 mb-3">口径与边界</h2>
           <div className="rounded-2xl border border-slate-100 shadow-soft p-5 space-y-3">
             <p className="text-sm text-slate-700 leading-relaxed">
-              本报告为多场景推演决策底稿：差异 = <b>目标场景 − 基线场景</b>，只陈述发生了什么变化，<b>不评判方案优劣、不自动推荐方案</b>；建议动作由 HRBP / 业务负责人结合业务背景填写。
+              差异 = <b>目标场景 − 基线场景</b>。建议动作由 HRBP 或业务负责人结合业务背景填写。
             </p>
             <p className="text-sm text-slate-700 leading-relaxed">
-              指标口径自本版本起：管理幅度 = 每名管理者直管人数的<b>中位数</b>（明确汇报优先、无负责人子组向上归属、兼任合并）（+ 极值兜底）；层级深度 = 部门深度分布的 <b>P90</b>（+ max 硬上限与最深链定位）；管理者比 = <b>内部正职负责人和有明确下属者的并集</b> ÷ 含管理者全员；与胜任度同源去重，缺失数据不计入红黄绿。
+              总人数按架构内真人去重，缺口只统计有效编制覆盖范围。个人成本优先，缺失时按职级成本估算。
+            </p>
+            <p className="text-sm text-slate-700 leading-relaxed">
+              管理幅度展示直管人数中位数，按管理类型分别判读。个人汇报以明确上级为先，无明确上级时向上查找正职负责人。
+              汇报链长度取完整人员汇报链的 <b>P90</b>，单条过长的链也会提示关注。部门层级仅供参考。
+              管理者比 = <b>内部正职负责人和有明确下属者的并集</b> ÷ 含管理者的全员人数。
             </p>
             <p className="text-sm text-slate-700 leading-relaxed">
               场景数据不一致（如一侧未配置编制）时，差异按 <b>无数据/不可比</b> 呈现，不把缺失当 0 计算。

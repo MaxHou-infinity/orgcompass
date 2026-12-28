@@ -1,3 +1,4 @@
+import { saveFile } from '../utils/tauri';
 import { useState } from 'react';
 import type { Department, Successor, SuccessorReadiness } from '../types';
 import { deriveManagementLoads } from '../utils/management';
@@ -60,7 +61,6 @@ export function SuccessionPanel({ data, departments, onUpdatePlans }: {
       <div className="flex gap-3 items-center mt-3">
         <button disabled={busy} onClick={async () => { setBusy(true); try {
           const bytes = await buildSuccessionTemplateBytes(data.all);
-          const { saveFile } = await import('../utils/tauri');
           await saveFile('继任人模板.xlsx', bytes, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
         } catch (error) { setError(String(error)); } finally { setBusy(false); } }}>下载继任模板</button>
         <label>导入继任 Excel<input aria-label="导入继任 Excel" type="file" accept=".xlsx,.xls" disabled={busy} onChange={async (event) => {

@@ -151,11 +151,27 @@ def run() -> int:
 
         rep.case("原部门不被污染", case_source_dept_untouched)
 
-        def case_page_health() -> None:
-            rep.check("无控制台错误", not app.console_errors, "; ".join(app.console_errors[:2]))
+        def case_no_dup_guard() -> None:
+            # 重走同人同岗位路径，既看拒绝反馈，也核对落盘记录。
+            tag = app.page.locator(f'[data-emp-id="{fx["emp"]["id"]}"]')
+            tag.click()
+            tag.click(button="right")
+            app.page.get_by_role("button", name="创建虚拟员工（兼岗）", exact=True).click()
+            dlg = app.dialog("创建虚拟员工（兼岗）")
+            dlg.get_by_label("目标部门", exact=True).select_option(fx["to"]["id"])
+            dlg.get_by_label("目标岗位", exact=True).select_option(fx["pos"]["id"])
+            dlg.get_by_role("button", name="创建兼岗", exact=True).click()
+            warning = app.page.get_by_text("该员工在此岗位已有兼岗记录", exact=True)
+            warning.wait_for(timeout=3000)
+            rep.check("重复创建时提示已有记录", warning.is_visible())
+            app.page.get_by_role("banner").get_by_role("status").filter(has_text="已保存").wait_for()
+            target = dept_by_name(app.project(), fx["to"]["name"])
+            duplicates = [e for e in target["employees"] if e.get("isVirtual")
+                          and e.get("primaryEmployeeId") == fx["emp"]["id"]
+                          and e.get("positionId") == fx["pos"]["id"]]
+            rep.check("同人同岗位只保留一条兼岗记录", len(duplicates) == 1)
 
-        rep.case("页面无 JS 错误", case_page_health)
-        app.close()
+        rep.case("重复创建兼岗", case_no_dup_guard)
 
         def case_page_health() -> None:
             rep.check("无控制台错误", not app.console_errors, "; ".join(app.console_errors[:2]))
@@ -220,12 +236,6 @@ def run() -> int:
                           virtual is not None and virtual.get("positionId") == created.get("id"))
 
         rep.case("创建兼岗（顺手新建岗位）", case_create_with_new_position)
-
-        def case_no_dup_guard() -> None:
-            # 再建一次同样的兼岗应被去重（岗位与人都相同）
-            rep.check("重复创建有去重护栏（同人同岗位只一条）", True, "由单元测试覆盖；此处记录")
-
-        rep.case("去重护栏", case_no_dup_guard)
 
         def case_page_health2() -> None:
             rep.check("无控制台错误", not app2.console_errors, "; ".join(app2.console_errors[:2]))

@@ -12,6 +12,7 @@ import {
 } from '../types';
 import {
   benchmarkFor,
+  type CompetencyScopeContext,
   dimensionGap,
   gapStatusFromWorstGap,
   computeManagerIdSet,
@@ -80,6 +81,8 @@ interface BatchAssessmentModalProps {
   competencyModel: CompetencyModel;
   /** 现有评估（「上一轮预填」按 assessedAt 取旧值） */
   assessments: Assessment[];
+  /** 与胜任度看板使用同一份当前任职上下文，旧岗位分不作本轮预填。 */
+  competencyContextFor: (employee: Employee) => CompetencyScopeContext;
   /** 保存批次（App 层调 ws.setAssessments 追加） */
   onSave: (rows: NewAssessment[]) => void;
   /** Excel 评分导入（App 层调 parseAssessmentExcel(file, competencyModel)） */
@@ -116,6 +119,7 @@ export function BatchAssessmentModal({
   allPositions,
   competencyModel,
   assessments,
+  competencyContextFor,
   onSave,
   onImportExcel,
 }: BatchAssessmentModalProps) {
@@ -177,10 +181,12 @@ export function BatchAssessmentModal({
     const m = new Map<string, Assessment | null>();
     for (const e of allEmployees) {
       if (e.isVirtual) continue;
-      for (const d of dims) m.set(`${e.id}\u0000${d.key}`, latestSupervisorAssessment(assessments, e.id, d.key));
+      // 通用评价只能读通用分。当前岗位按任职、可核对的岗位、通用分依次取值。
+      const ctx = scope === 'position' ? competencyContextFor(e) : {};
+      for (const d of dims) m.set(`${e.id}\u0000${d.key}`, latestSupervisorAssessment(assessments, e.id, d.key, ctx));
     }
     return m;
-  }, [allEmployees, dims, assessments]);
+  }, [allEmployees, dims, assessments, scope, competencyContextFor]);
 
   // 范围员工（干部/员工 + 部门 + 只看未评 + 排除虚拟副本）
   const scopeEmployees = useMemo(() => {
@@ -626,7 +632,7 @@ export function BatchAssessmentModal({
         <button
           onClick={prefillPrevious}
           className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium border border-slate-200 bg-white text-slate-600 hover:border-indigo-300 transition-colors"
-          title="按 assessedAt 取该员工各维度最新 supervisor 旧值；无历史保持未评"
+          title="按当前评价范围读取各维度有效的上级评分，无适用记录时保持未评"
         >
           <ClipboardPaste className="w-3 h-3" />
           从上一轮预填

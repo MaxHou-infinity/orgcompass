@@ -35,6 +35,12 @@ export function ScenarioSwitcher({
   const [inputValue, setInputValue] = useState('');
   const [targetId, setTargetId] = useState<string | null>(null);
   const ref = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const closeAndFocus = () => {
+    setOpen(false);
+    setAction('idle');
+    trigger.current?.focus();
+  };
 
   useEffect(() => {
     const handleClick = (e: MouseEvent) => {
@@ -69,20 +75,23 @@ export function ScenarioSwitcher({
     if (!val) return;
     if (action === 'create') onCreate(val);
     else if (action === 'rename' && targetId) onRename(targetId, val);
-    setAction('idle');
-    setOpen(false);
+    closeAndFocus();
   };
 
   return (
     <div className="relative shrink-0" ref={ref} onKeyDown={(event) => {
-      if (event.key === 'Escape' && open) {
+      if (event.key === 'Escape' && open && !event.nativeEvent.isComposing) {
         event.stopPropagation();
+        closeAndFocus();
+      }
+    }} onBlur={(event) => {
+      if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) {
         setOpen(false);
         setAction('idle');
-        ref.current?.querySelector('button')?.focus();
       }
     }}>
       <button
+        ref={trigger}
         onClick={() => {
           setOpen((v) => !v);
           setAction('idle');
@@ -97,46 +106,46 @@ export function ScenarioSwitcher({
       </button>
 
       {open && (
-        <div className="absolute right-0 top-full mt-2 w-72 max-w-[calc(100vw-2rem)] rounded-2xl bg-white/90 backdrop-blur-xl border border-slate-100 shadow-xl p-2 z-50 animate-fadeInUp">
-          <div className="px-3 py-1.5 text-[10px] uppercase tracking-wider text-slate-400">场景</div>
+        <div className="absolute right-0 top-full mt-2 w-72 max-w-[calc(100vw-2rem)] max-h-[60vh] overflow-y-auto rounded-2xl bg-white border border-slate-100 shadow-xl p-2 z-50 animate-fadeInUp">
+          <div className="px-3 py-1.5 text-xs font-medium text-slate-600">场景</div>
           {scenarios.map((s) => (
             <div
               key={s.id}
-              onClick={() => {
-                if (action === 'rename' && targetId === s.id) return;
-                onSwitch(s.id);
-                setOpen(false);
-                setAction('idle');
-              }}
-              className={`group flex items-center gap-2 px-3 py-2 rounded-xl hover:bg-indigo-50 transition-colors cursor-pointer ${
+              className={`flex items-center gap-2 px-2 rounded-xl hover:bg-indigo-50 transition-colors ${
                 s.id === currentScenarioId ? 'bg-indigo-50/60' : ''
               }`}
             >
               {action === 'rename' && targetId === s.id ? (
-                <form onSubmit={submit} className="flex-1" onClick={(e) => e.stopPropagation()}>
+                <form onSubmit={submit} className="flex-1 py-2">
                   <input
                     autoFocus
+                    aria-label="重命名场景"
                     value={inputValue}
                     onChange={(e) => setInputValue(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Escape') {
-                        setAction('idle');
-                        setTargetId(null);
-                      }
-                    }}
                     className="w-full px-2 py-1 border border-indigo-300 rounded-lg text-sm focus-ring"
                   />
                 </form>
               ) : (
                 <>
-                  <span className="flex-1 text-sm text-slate-700">{s.name}</span>
-                  <span className="text-[10px] text-slate-300">{fmtTime(s.updatedAt)}</span>
-                  {s.id === currentScenarioId && <Check className="w-4 h-4 text-indigo-500" />}
+                  <button
+                    aria-current={s.id === currentScenarioId ? 'true' : undefined}
+                    aria-label={`切换到场景「${s.name}」`}
+                    title={s.name}
+                    onClick={() => { onSwitch(s.id); closeAndFocus(); }}
+                    className="flex flex-1 min-w-0 items-center gap-1 py-2 text-left rounded-md"
+                  >
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-sm text-slate-800">{s.name}</span>
+                      <span className="block text-xs text-slate-600">{fmtTime(s.updatedAt)}</span>
+                    </span>
+                    {s.id === currentScenarioId && <Check className="w-4 h-4 text-indigo-600" />}
+                  </button>
                   <div className="flex items-center gap-1">
                     <button
                       onClick={(e) => startRename(e, s.id, s.name)}
                       className="p-1 rounded hover:bg-slate-100 text-slate-400 hover:text-slate-600"
                       title="重命名"
+                      aria-label={`重命名场景「${s.name}」`}
                     >
                       <Settings2 className="w-3.5 h-3.5" />
                     </button>
@@ -147,17 +156,22 @@ export function ScenarioSwitcher({
                       }}
                       className="p-1 rounded hover:bg-slate-100 text-slate-400 hover:text-slate-600"
                       title="复制"
+                      aria-label={`复制场景「${s.name}」`}
                     >
                       <Copy className="w-3.5 h-3.5" />
                     </button>
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
-                        onDelete(s.id);
+                        if (window.confirm(`确定删除场景「${s.name}」？此操作不可恢复。`)) {
+                          onDelete(s.id);
+                          closeAndFocus();
+                        }
                       }}
                       disabled={scenarios.length <= 1}
                       className="p-1 rounded hover:bg-red-50 text-slate-400 hover:text-red-500 disabled:opacity-30 disabled:cursor-not-allowed"
                       title="删除"
+                      aria-label={`删除场景「${s.name}」`}
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
@@ -171,11 +185,9 @@ export function ScenarioSwitcher({
             <form onSubmit={submit} className="px-2 py-1">
               <input
                 autoFocus
+                aria-label="新场景名称"
                 value={inputValue}
                 onChange={(e) => setInputValue(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Escape') setAction('idle');
-                }}
                 className="w-full px-2 py-1.5 border border-indigo-300 rounded-lg text-sm focus-ring"
               />
             </form>
@@ -191,8 +203,8 @@ export function ScenarioSwitcher({
               <button
                 onClick={(e) => {
                   e.stopPropagation();
+                  closeAndFocus();
                   onManage();
-                  setOpen(false);
                 }}
                 className="ml-auto flex items-center gap-1 px-2 py-1.5 rounded-lg text-sm text-slate-500 hover:bg-slate-100 transition-colors"
               >
