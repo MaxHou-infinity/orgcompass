@@ -1,3 +1,4 @@
+import { flattenPositions } from './positions';
 import { isBusinessContext } from './businessContext';
 import { isSuccessorReadiness } from './succession';
 import { isManagementType } from './managementBenchmarks';
@@ -98,6 +99,7 @@ export function createScenario(
     createdAt: now,
     updatedAt: now,
     departments: snapshot.departments,
+    positions: flattenPositions(snapshot.departments),
     allEmployeesFlat: snapshot.allEmployeesFlat,
     levelConfigs: snapshot.levelConfigs,
     canvas: snapshot.canvas,
@@ -117,6 +119,7 @@ export function cloneScenario(scenario: Scenario, now: string = new Date().toISO
     createdAt: now,
     updatedAt: now,
     departments: structuredClone(scenario.departments),
+    positions: structuredClone(flattenPositions(scenario.departments)),
     allEmployeesFlat: structuredClone(scenario.allEmployeesFlat),
     levelConfigs: scenario.levelConfigs.map((c) => ({ ...c })),
     canvas: { ...scenario.canvas },
@@ -137,6 +140,14 @@ export function createProject(name: string, now: string = new Date().toISOString
     scenarios: [baseline],
     meta: { createdAt: now, updatedAt: now, version: PROJECT_VERSION },
   };
+}
+
+/** 备份包含全部场景、未排入人员和共享配置。 */
+export function hasBackupData(project: ProjectFile): boolean {
+  return !!(project.orgTemplates?.length || project.businessContext || project.healthThresholds
+    || project.levelConfigs?.length || project.scenarios.length > 1
+    || project.scenarios.some((scene) => scene.departments.length || scene.allEmployeesFlat.length
+      || scene.assessments?.length || scene.positionAssignments?.length || scene.positions?.length));
 }
 
 /** —— 序列化 —— */
@@ -788,11 +799,18 @@ export function parseProject(raw: string): ProjectFile | null {
 
 /** —— localStorage IO —— */
 
-export function loadProject(): ProjectFile | null {
+/** 本窗口最后一次实际读到或成功写入的原文。旧版项目也能参与冲突检测。 */
+export interface StorageCursor {
+  raw: string | null;
+  conflict: boolean;
+}
+
+export function loadProject(cursor?: StorageCursor): ProjectFile | null {
   projectLoadIssue = null;
   if (typeof localStorage === 'undefined') return null;
   try {
     const raw = localStorage.getItem(PROJECT_STORAGE_KEY);
+    if (cursor) cursor.raw = raw;
     if (!raw) return null;
     const json = decodeStoredProject(raw);
     if (!json) throw new Error('自动保存内容无法解压，原数据已保留。');
@@ -861,14 +879,24 @@ export function snapshotCurrentProject(reason: string): boolean {
     // 快照键必须唯一：同一毫秒内连续快照（导入后立刻恢复等）若复用同名键，
     // 淘汰旧项时会把仍被索引引用的键删掉，导致「有记录、无内容」。
     const key = `${PROJECT_BACKUP_KEY}.${at}.${uid('bk')}`;
+    const previous = listProjectBackups();
+    const index = [{ key, at, reason }, ...previous].slice(0, MAX_SNAPSHOTS);
+    const encodedIndex = JSON.stringify(index);
+    // 不提前淘汰旧快照。尤其是数据有空间、索引写入却超额的情况。
     localStorage.setItem(key, raw);
-    const index = listProjectBackups();
-    index.unshift({ key, at, reason });
-    while (index.length > MAX_SNAPSHOTS) {
-      const dropped = index.pop();
-      if (dropped) localStorage.removeItem(dropped.key);
+    try {
+      if (localStorage.getItem(key) !== raw || !readProjectBackup(key)) throw new Error('快照无法读回');
+      localStorage.setItem(BACKUP_INDEX_KEY, encodedIndex);
+      if (localStorage.getItem(BACKUP_INDEX_KEY) !== encodedIndex) throw new Error('快照索引无法读回');
+    } catch (error) {
+      localStorage.removeItem(key);
+      throw error;
     }
-    localStorage.setItem(BACKUP_INDEX_KEY, JSON.stringify(index));
+    for (const dropped of previous.slice(MAX_SNAPSHOTS - 1)) {
+      if (dropped.key.startsWith(PROJECT_BACKUP_KEY + '.') && dropped.key !== BACKUP_INDEX_KEY) {
+        localStorage.removeItem(dropped.key);
+      }
+    }
     return true;
   } catch (error) {
     console.error('写入项目快照失败:', error);
@@ -891,10 +919,14 @@ export function readProjectBackup(key: string): ProjectFile | null {
   }
 }
 
-export function persistProject(project: ProjectFile): boolean {
+export function persistProject(project: ProjectFile, cursor?: StorageCursor): boolean {
   if (typeof localStorage === 'undefined') return true;
   try {
     const raw = localStorage.getItem(PROJECT_STORAGE_KEY);
+    if (cursor && (cursor.conflict || raw !== cursor.raw)) {
+      cursor.conflict = true;
+      return false;
+    }
     if (raw) {
       const json = decodeStoredProject(raw);
       if (!json) throw new Error('原自动保存无法读取，禁止覆盖');
@@ -908,10 +940,14 @@ export function persistProject(project: ProjectFile): boolean {
       }
     }
     const compactJson = JSON.stringify(project);
-    localStorage.setItem(
-      PROJECT_STORAGE_KEY,
-      `${COMPRESSED_STORAGE_PREFIX}${compressToUTF16(compactJson)}`,
-    );
+    const encoded = COMPRESSED_STORAGE_PREFIX + compressToUTF16(compactJson);
+    // 压缩大项目期间另一个窗口仍可能完成保存，再检查一次。
+    if (cursor && localStorage.getItem(PROJECT_STORAGE_KEY) !== cursor.raw) {
+      cursor.conflict = true;
+      return false;
+    }
+    localStorage.setItem(PROJECT_STORAGE_KEY, encoded);
+    if (cursor) cursor.raw = encoded;
     return true;
   } catch (error) {
     console.error('保存项目失败:', error);

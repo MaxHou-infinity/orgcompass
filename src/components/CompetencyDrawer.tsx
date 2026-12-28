@@ -124,7 +124,7 @@ interface CompetencyDrawerProps {
   levelConfigs?: LevelConfig[];
   /** v2.3 M3：导出/交付入口（消费同一份 board 派生结果） */
   onExportGapList?: (board: BoardDerivation) => void;
-  /** 点击部门卡 → 画布定位该部门 */
+  /** 返回画布时定位当前下钻部门 */
   onFocusDept: (deptId: string) => void;
   /** 点击员工行 → 打开胜任度详情 */
   onOpenDetail: (empId: string) => void;
@@ -155,7 +155,7 @@ export function CompetencyPage({
   onOpenModelConfig,
   confirmedNotCompetent,
 }: CompetencyDrawerProps) {
-  // 本地「聚焦部门」state（点击部门卡聚焦；同时调用 onFocusDept 定位画布）
+  // 本地「聚焦部门」state（点击部门卡仅下钻，返回画布时再定位）
   const [selectedDeptId, setSelectedDeptId] = useState<string | null>(null);
   /** v2.3 M3：范围是否含下级（默认含，与部门汇总口径一致） */
   const [includeChildren, setIncludeChildren] = useState(true);
@@ -309,7 +309,10 @@ export function CompetencyPage({
       title={selectedDeptId ? `${board.scopeLabel.split('（')[0]} · 胜任度` : '胜任度'}
       subtitle="选择部门查看岗位和人员，点击姓名复核评分依据"
       icon={<Target className="w-5 h-5 text-indigo-500" />}
-      onBack={onClose}
+      onBack={() => {
+        onClose();
+        if (selectedDeptId) onFocusDept(selectedDeptId);
+      }}
       actions={<>
         <button
           onClick={onStartBatch}
@@ -473,7 +476,7 @@ export function CompetencyPage({
           {board.deptCards.length > 0 && (
             <section>
               <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">
-                {selectedDeptId ? '下级部门' : '一级部门'}（点击下钻并定位画布）
+                {selectedDeptId ? '下级部门' : '一级部门'}（点击下钻，返回画布时定位）
               </h3>
               <div className="grid grid-cols-1 min-[540px]:grid-cols-2 gap-3">
                 {board.deptCards.map((card) => {
@@ -482,14 +485,11 @@ export function CompetencyPage({
                   return (
                     <button
                       key={card.deptId}
-                      onClick={() => {
-                        setSelectedDeptId(card.deptId);
-                        onFocusDept(card.deptId);
-                      }}
+                      onClick={() => setSelectedDeptId(card.deptId)}
                       className={`min-w-0 rounded-xl bg-white border border-slate-200 p-4 text-left transition-all hover:shadow-md ${
                         selectedDeptId === card.deptId ? 'ring-2 ring-indigo-400' : ''
                       }`}
-                      title="点击下钻该部门（并画布定位）"
+                      title="点击下钻该部门，返回画布时定位"
                     >
                       <div className="flex items-center justify-between mb-2">
                         <span className="text-sm font-bold text-slate-800 truncate flex items-center gap-1">

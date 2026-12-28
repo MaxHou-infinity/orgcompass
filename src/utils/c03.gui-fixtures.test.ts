@@ -97,27 +97,27 @@ describe('C03 GUI 格式4对照夹具', () => {
 
     expect(u.gapCostIncomplete).toBe(true);
     expect(u.totalGapCost).toBeNull();
-    expect(formatGapCostSide(u)).not.toBe('0w');
+    expect(formatGapCostSide(u)).not.toBe('0 万元/月');
     expect(formatGapCostSide(u)).toContain('未估');
 
     expect(p.gapCostIncomplete).toBe(true);
     expect(p.totalGapCost).toBeNull();
     expect(p.gapCostKnownSubtotal).toBe(4);
     expect(p.gapCostUnestimatedCount).toBe(1);
-    expect(formatGapCostSide(p)).toBe('4w（已知小计，另有 1 项无法估算）');
+    expect(formatGapCostSide(p)).toBe('4 万元/月（已知小计，另有 1 项无法估算）');
 
     expect(k.gapCostIncomplete).toBe(false);
     expect(k.totalGapCost).toBe(4);
-    expect(formatGapCostSide(k)).toBe('4w');
+    expect(formatGapCostSide(k)).toBe('4 万元/月');
 
     expect(z.gapCostIncomplete).toBe(false);
     expect(z.totalGapCost).toBe(0);
-    expect(formatGapCostSide(z)).toBe('0w');
+    expect(formatGapCostSide(z)).toBe('0 万元/月');
 
     expect(computeDiffTotals(unknown, known, TH).gapCostDelta).toBeNull();
     expect(formatGapCostDelta(null)).toBe('无数据/不可比');
     expect(computeDiffTotals(zero, zero, TH).gapCostDelta).toBe(0);
-    expect(formatGapCostDelta(0)).toBe('Δ 0w');
+    expect(formatGapCostDelta(0)).toBe('Δ 0 万元/月');
     expect(computeDiffTotals(known, zero, TH).gapCostDelta).toBe(-4);
 
     const saved = save('c03-gui-scenarios.orgproj', raw);

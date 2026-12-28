@@ -10,7 +10,7 @@ export interface Employee {
   dept5?: string;
   dept6?: string;
   isVirtual?: boolean;
-  /** 个人月均成本（可选；L3 成本分析用）。缺省时降级按职级成本映射核算。 */
+  /** 个人月均成本（万元/月）。缺省时按职级成本映射核算。 */
   cost?: number;
   /** 目标职级（可选；员工层职级差距红黄绿分析用）。 */
   targetLevel?: string;
@@ -25,6 +25,8 @@ export interface Employee {
   primaryEmployeeId?: string;
   /** 汇报线/直接上级（外键 → Employee.id 或 employeeId） */
   reportsToEmployeeId?: string;
+  /** 导入时明确提供了上级，但无法唯一确认。不得改按部门负责人推断。 */
+  reportingIssue?: '重名无法匹配' | '引用不存在' | '冲突汇报';
 }
 
 export interface Department {

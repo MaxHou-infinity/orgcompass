@@ -127,6 +127,8 @@ export interface L2Metric {
   includedInOverall?: boolean;
   referenceOnly?: boolean;
   functionalSpans?: ReturnType<typeof computeFunctionalSpans>;
+  /** 超编占比按覆盖范围内实际人数计算，空岗率的分母则是有效编制。 */
+  overstaffing?: { excess: number; actual: number; percent: number };
   dataWarning?: string;
   key: 'span' | 'depth' | 'managerRatio' | 'vacancy' | 'succession' | 'managerPipeline' | 'gradeInversion' | 'managerCost' | 'duplicatePositions' | 'reportingConflicts';
   label: string;
@@ -150,14 +152,19 @@ export interface L3DeptRow {
   level: number;
   /** 编制（子树合计；未配置为 null） */
   headcount: number | null;
-  /** 实际人数（子树合计） */
+  /** 无直属岗位时可编辑的本部门编制，不含下级。 */
+  directHeadcount: number | null;
+  /** 子树所有真人，独立于编制配置，供人员变更比较。 */
+  subtreeEmployees: number;
+  /** 编制覆盖内实际人数，未配置时展示子树真人数。 */
   actual: number;
   /** 缺口 = 编制 - 实际；正=空岗待补，负=超编 */
   gap: number | null;
   /** 平均月成本 */
   avgCost: number;
-  /** 实际成本 */
+  /** 已知实际成本和缺少成本依据的人数 */
   actualCost: number;
+  unknownEmployees: number;
   /** 缺口成本 = 缺口 × 平均成本；**找不到成本依据时为 null（无法估算），不写成 0**（v2.3.1 F-11） */
   gapCost: number | null;
   /** 不把岗位成本、历史部门平均成本或数据不足混为同一种依据。 */
@@ -911,6 +918,7 @@ export function computeL2(roots: Department[], thresholds: HealthThresholds = ge
   const configuredActual = coverage.actual;
   const foundHeadcount = coverage.headcount !== null;
   let vacancy: number | null = null;
+  let overstaffing: L2Metric['overstaffing'];
   let vacancyStatusVal: HealthStatus = 'nodata';
   let vacancyVerdict = '未配置编制数据，无法计算空岗率';
   if (foundHeadcount && headcount > 0) {
@@ -920,11 +928,14 @@ export function computeL2(roots: Department[], thresholds: HealthThresholds = ge
       // v2.3.1（F-01）：超编时 gap<0 → 旧实现把负值送进 vacancyStatus(rate <= 10) → 恒 healthy，
       // 判读还写成「编制基本满编」，与同屏 L1/L3 的 overStatus 判定方向相反。
       // 超编必须走超编梯度口径（与 deptStatus 完全一致）。
-      vacancyStatusVal = overStatus(Math.abs(gap) / Math.max(configuredActual, 1), thresholds);
+      const ratio = -gap / configuredActual;
+      overstaffing = { excess: -gap, actual: configuredActual, percent: round1(ratio * 100) };
+      vacancyStatusVal = overStatus(ratio, thresholds);
       vacancyVerdict =
         vacancyStatusVal === 'danger'
           ? '实际人数已超出编制，超编明显；请通过内部转岗或编制调整处理'
           : '实际人数已超出编制，需关注';
+      vacancyVerdict += `。超编 ${-gap} 人，占编制覆盖范围内实际 ${configuredActual} 人的 ${overstaffing.percent}%。`;
     } else {
       vacancyStatusVal = vacancyStatus(vacancy, thresholds);
       vacancyVerdict =
@@ -1010,7 +1021,7 @@ export function computeL2(roots: Department[], thresholds: HealthThresholds = ge
       verdict: managerRatioVerdict,
       managerBreakdown,
     },
-    { key: 'vacancy', label: '空岗率', value: vacancy, unit: '%', status: vacancyStatusVal, verdict: vacancyVerdict },
+    { key: 'vacancy', label: '空岗率', value: vacancy, unit: '%', status: vacancyStatusVal, verdict: vacancyVerdict, overstaffing },
   ];
 }
 
@@ -1043,7 +1054,7 @@ export const METRIC_CALIBER_NOTES: Record<DiagnosticMetricKey, string> = {
   span: '按每名管理者的直属下属岗位序列映射到操作型、知识型或专家型；缺少序列时使用部门默认，否则暂按知识型并记录完整度。直属人数不含负责人本人，优先 reportsToEmployeeId，按类型计算中位数与健康占比，每类至少 3 名管理者参与总灯号，取可评价类型最差状态。先判小样本，再判汇报覆盖率；结构推断不等于已核实的汇报事实。',
   depth: '汇报链长度 = 从每个人沿显式优先、组织结构兜底的上级关系走到根，数经过的管理者。P90 参与总评，另展示 P50、最长及完整人名路径。途经异常人员的链不伪装成短链；部门层级及最大层数保留参考、不参与总评。职级按可比职级值比较，未知职级跳过；平级提示不参与总评。',
   managerRatio: '管理者比 = 内部正职负责人（owner）与有明确直接下属者的并集 ÷ 员工总数，分子分母按真人同一键去重，不含虚拟兼岗。正职身份与实际带人身份分别展示；副职/代理头衔本身不足以计入，但有明确下属时按带人事实计入，与胜任度共用同一集合。外部人员不计内部管理者。另展示 IC:Mgr 与样本人数；当前百分比阈值为可配置的产品规则，不是行业或统计显著性标准，无管理关系数据时显示灰色。',
-  vacancy: '空岗率 =（有效编制 − 实际）÷ 有效编制。有效编制优先读取直属正常岗位（编制 > 0），无岗位时兼容历史部门编制；向下累加，不从上级继承编制名额。实际人数按同一覆盖范围、按真人内部 ID 去重。未配置或编制冻结均不作红黄绿异常判读，冻结单独说明本期不计缺口。实际人数超出编制时空岗率为负，按当前配置的超编梯度判读。当前不含在途 offer、待入职和待离职；空岗可能是战略储备，缺口不等于已批准招聘需求。',
+  vacancy: '空岗率 =（有效编制 − 实际）÷ 有效编制。有效编制优先读取直属正常岗位（编制 > 0），无岗位时兼容历史部门编制；向下累加，不从上级继承编制名额。实际人数按同一覆盖范围、按真人内部 ID 去重。未配置或编制冻结均不作红黄绿异常判读，冻结单独说明本期不计缺口。实际人数超出编制时空岗率为负，按超编人数占编制覆盖范围内实际人数的比例判读。当前不含在途 offer、待入职和待离职；空岗可能是战略储备，缺口不等于已批准招聘需求。',
 };
 
 /** 取某指标口径说明。 */
@@ -1071,7 +1082,7 @@ function summarizeDiagnosis(metrics: L2Metric[]): HealthSummary {
   if (red > 0) {
     diagnosis = `存在明显异常（${red} 项预警），建议优先治理。`;
   } else if (yellow > 0) {
-    diagnosis = '整体健康，部分指标需持续关注。';
+    diagnosis = `有 ${yellow} 项指标需持续关注。`;
   } else if (unavailable > 0) {
     diagnosis = '已评估指标未见异常，仍有指标因数据缺失或样本不足暂不判定，暂不判断整体健康。';
   } else {
@@ -1141,10 +1152,13 @@ export function computeL3(roots: Department[], configs: LevelConfig[], threshold
       name: d.name,
       level: d.level,
       headcount,
+      directHeadcount: deptHeadcount(d),
+      subtreeEmployees: employees.length,
       actual,
       gap,
       avgCost,
       actualCost,
+      unknownEmployees: employees.filter((e) => !hasEmployeeCost(e, configs)).length,
       gapCost,
       gapCostBasis,
       gapCostKnownSubtotal,
@@ -1257,6 +1271,22 @@ export interface HealthScopeOptions {
   includeChildren?: boolean;
 }
 
+/** 健康度和场景对比共享同一份真人统计。编制覆盖只用于计算缺口。 */
+export function workforceTotals(departments: Department[], configs: LevelConfig[]) {
+  const employees = new Map<string, Employee>();
+  let knownCost = 0;
+  let unknownEmployees = 0;
+  for (const dept of flattenDepartments(departments)) {
+    for (const emp of dept.employees) {
+      if (emp.isVirtual || employees.has(emp.id)) continue;
+      employees.set(emp.id, emp);
+      if (hasEmployeeCost(emp, configs)) knownCost += employeeCost(emp, configs);
+      else unknownEmployees++;
+    }
+  }
+  return { employees, knownCost: round1(knownCost), unknownEmployees };
+}
+
 export function computeHealthReport(
   depts: Department[],
   configs: LevelConfig[],
@@ -1286,12 +1316,11 @@ export function computeHealthReport(
   const l3 = computeL3(scope, configs, thresholds);
 
   // 汇总从原始人员去重计算，不能相加包含子树的展示行。
-  const employees = new Map(flattenDepartments(scope).flatMap((d) => d.employees).filter((e) => !e.isVirtual).map((e) => [e.id, e]));
+  const { employees, knownCost: totalCost, unknownEmployees } = workforceTotals(scope, configs);
   const totalEmployees = employees.size;
   const configuredHeadcount = l1.filter((row) => row.headcount !== null).length;
   const coverage = headcountCoverage(scope);
   const totalGap = coverage.headcount === null ? null : coverage.headcount - coverage.actual;
-  const totalCost = round1([...employees.values()].reduce((sum, emp) => sum + employeeCost(emp, configs), 0));
 
   const totals: ReportTotals = {
     totalEmployees,
@@ -1305,7 +1334,6 @@ export function computeHealthReport(
   const roles = deriveManagerRoles(scope, [...employees.values()]);
   const layers = new Map<number, HealthReport['costBreakdown']['layers'][number]>();
   const costSeen = new Set<string>();
-  let unknownEmployees = 0;
   let managerKnownCost = 0;
   for (const d of flattenDepartments(scope)) {
     for (const e of d.employees) {
@@ -1317,7 +1345,7 @@ export function computeHealthReport(
         const cost = employeeCost(e, configs);
         layer.knownCost += cost;
         if (roles.managerIds.has(e.id)) managerKnownCost += cost;
-      } else { layer.unknownEmployees++; unknownEmployees++; }
+      } else { layer.unknownEmployees++; }
       layers.set(d.level, layer);
     }
   }
@@ -1575,7 +1603,7 @@ export function generateDeptSuggestions(
         deptId: row.deptId,
         deptName: row.name,
         title: `${row.name} 存在 ${row.gap} 个空岗`,
-        detail: `编制 ${row.headcount}，实际 ${row.actual}，空岗率 ${rate.toFixed(1)}%。建议优先补齐，${row.gapCost === null ? '当前无成本依据（无法估算缺口成本）' : `缺口成本约 ${row.gapCost}w`}。`,
+        detail: `编制 ${row.headcount}，实际 ${row.actual}，空岗率 ${rate.toFixed(1)}%。建议优先补齐，${row.gapCost === null ? '当前无成本依据（无法估算缺口成本）' : `缺口成本约 ${row.gapCost} 万元/月`}。`,
       });
     } else if (row.gap != null && row.gap < 0) {
       const over = Math.abs(row.gap) / Math.max(row.actual, 1);
@@ -1653,7 +1681,7 @@ export function generateLevelGapSuggestions(departments: Department[]): HealthSu
 /**
  * v2.3.2：职级配置覆盖率建议 —— 「名册里有、配置里没有」的职级必须被看见。
  *
- * 这些人的卡片颜色会回落成灰色、**成本按 0 计**（`costForLevel` 找不到就返回 0）、
+ * 这些人的卡片颜色会回落成灰色、没有个人成本时也缺少职级成本依据、
  * 职级分布还会把他们单独分一档。旧实现三处全是静默降级，用户只会觉得"数字不对"。
  * 严重度取 `major`：它会直接改变成本与分布结论，但不是崩溃，也不该阻断使用。
  */
@@ -1673,7 +1701,7 @@ export function generateUnconfiguredLevelSuggestions(
     severity: 'major',
     title: `有 ${total} 人的职级不在职级配置中（${missing.length} 种取值）`,
     detail:
-      `${detail}。这些人的卡片颜色按灰色兜底、成本按 0 计、职级分布会被单独分成一档。` +
+      `${detail}。这些人的卡片颜色按灰色兜底、没有个人成本依据时成本标记为缺失、职级分布会被单独分成一档。` +
       '常见原因：职级字段里写了额外信息（如「L3.2Acting」把代理状态写进了职级）。' +
       '建议在「职级管理」里补一条同名职级，或把员工表里的职级规范成已有职级后重新导入。',
   }];

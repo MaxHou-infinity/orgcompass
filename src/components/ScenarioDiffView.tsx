@@ -6,6 +6,7 @@ import { Scenario } from '../types';
 import {
   computeScenarioDiff,
   computeScenarioTotals,
+  summarizeRatingChanges,
   DeptDiff,
   PersonnelChange,
   ScenarioDiffResult,
@@ -20,7 +21,7 @@ import {
   getHealthThresholds,
   DEFAULT_HEALTH_THRESHOLDS,
 } from '../utils/analytics';
-import { STATUS_STYLE, fmt, fmtCost, formatGapCostSide } from '../utils/statusUI';
+import { STATUS_STYLE, fmt, fmtMetric, fmtCost, formatMonthlyCostSide, formatGapCostSide } from '../utils/statusUI';
 
 interface ScenarioDiffViewProps {
   healthThresholds?: HealthThresholds;
@@ -182,12 +183,12 @@ const PERSON_STYLE: Record<PersonnelChange['type'], string> = {
 
 /** 指标口径与明细：展开后显示口径说明 + 基线/目标两侧 breakdown（复用 analytics 的 breakdown，不重复计算） */
 function MetricDetail({
-  key,
+  metricKey: key,
   bL2,
   tL2,
   onLocateDept,
 }: {
-  key: L2Metric['key'];
+  metricKey: L2Metric['key'];
   bL2: L2Metric[];
   tL2: L2Metric[];
   onLocateDept: (deptId: string) => void;
@@ -204,7 +205,7 @@ function MetricDetail({
         <>
           <div className="text-[10px] text-slate-400 mb-1">
             中位数 {fmt(br.median)} 人 · 均值 {fmt(br.mean)} 人 · 极值 {fmt(br.min)}–{fmt(br.max)} 人 ·{' '}
-            {br.count} 个部门
+            {br.count} 名管理者
           </div>
           <div className="max-h-28 overflow-y-auto rounded-lg border border-slate-100">
             <table className="w-full text-[10px]">
@@ -248,7 +249,7 @@ function MetricDetail({
           ) : (
             <>
               <div className="text-[10px] text-slate-400 leading-snug">
-                P50={br.p50} 层 · P90={br.p90} 层 · 最深 {br.max} 层 · {br.deptCount} 个部门
+                部门层级（仅参考）P50={br.p50} 层 · P90={br.p90} 层 · 最深 {br.max} 层 · {br.deptCount} 个部门
               </div>
               {br.deepestDeptId && (
                 <button
@@ -257,7 +258,7 @@ function MetricDetail({
                   className="mt-1 block text-left text-[10px] text-indigo-500 hover:underline"
                   title="点击定位到画布"
                 >
-                  最深链：{br.deepestPath.join(' → ') || '—'}
+                  最深部门路径：{br.deepestPath.join(' → ') || '—'}
                 </button>
               )}
             </>
@@ -301,11 +302,13 @@ function MetricDetail({
     );
   }
 
-  // vacancy：仅口径说明（无 breakdown 结构）
-  return <div className="text-[10px] text-slate-400 leading-snug">无额外明细数据。</div>;
+  return (
+    <div className="space-y-2 text-xs text-slate-600 leading-snug">
+      <p>基线 · {b?.verdict ?? '暂无数据'}</p>
+      <p>目标 · {t?.verdict ?? '暂无数据'}</p>
+    </div>
+  );
 }
-
-const STATUS_RANK: Record<HealthStatus, number> = { nodata: -1, healthy: 0, warn: 1, danger: 2 };
 
 export function ScenarioDiffView({
   healthThresholds,
@@ -341,27 +344,7 @@ export function ScenarioDiffView({
 
   const overallBase = diff.overall.baseline;
   const overallTgt = diff.overall.target;
-  const improved = diff.metrics.filter(
-    (m) =>
-      m.comparable &&
-      m.baselineStatus &&
-      m.targetStatus &&
-      STATUS_RANK[m.targetStatus] < STATUS_RANK[m.baselineStatus],
-  ).length;
-  const worsened = diff.metrics.filter(
-    (m) =>
-      m.comparable &&
-      m.baselineStatus &&
-      m.targetStatus &&
-      STATUS_RANK[m.targetStatus] > STATUS_RANK[m.baselineStatus],
-  ).length;
-  const flatCount = diff.metrics.filter(
-    (m) =>
-      m.comparable &&
-      m.baselineStatus &&
-      m.targetStatus &&
-      STATUS_RANK[m.targetStatus] === STATUS_RANK[m.baselineStatus],
-  ).length;
+  const { improved, worsened, flatCount, comparable } = summarizeRatingChanges(diff.metrics);
   const employeesDelta = tTotals.totalEmployees - bTotals.totalEmployees;
 
   const visibleDepts = showAll
@@ -398,14 +381,15 @@ export function ScenarioDiffView({
             </div>
           </div>
           {/* 基线 / 目标 选择器（锚点默认第一个场景，可手动切换；目标默认当前场景） */}
-          <div className="mt-3 flex flex-wrap items-center gap-3 text-sm">
-            <label className="flex items-center gap-2">
-              <span className="text-xs text-slate-500">基线</span>
+          <div className="mt-3 grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3 text-sm">
+            <label className="flex min-w-0 items-center gap-2">
+              <span className="shrink-0 text-xs text-slate-500">基线</span>
               <select
                 aria-label="基线场景"
+                title={baseline.name}
                 value={baseline.id}
                 onChange={(e) => onSelectBaseline(e.target.value)}
-                className="px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-sm focus-ring"
+                className="min-w-0 flex-1 truncate px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-sm focus-ring"
               >
                 {scenarios
                   .filter((s) => s.id !== target.id)
@@ -415,16 +399,17 @@ export function ScenarioDiffView({
                     </option>
                   ))}
               </select>
-              <span className="text-[10px] text-slate-400">快照 {fmtTime(baseline.updatedAt)}</span>
+              <span className="shrink-0 text-[10px] text-slate-500">快照 {fmtTime(baseline.updatedAt)}</span>
             </label>
-            <span className="text-slate-400">vs</span>
-            <label className="flex items-center gap-2">
-              <span className="text-xs text-slate-500">目标</span>
+            <span className="hidden sm:inline text-slate-400">vs</span>
+            <label className="flex min-w-0 items-center gap-2">
+              <span className="shrink-0 text-xs text-slate-500">目标</span>
               <select
                 aria-label="目标场景"
+                title={target.name}
                 value={target.id}
                 onChange={(e) => onSelectTarget(e.target.value)}
-                className="px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-sm focus-ring"
+                className="min-w-0 flex-1 truncate px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-sm focus-ring"
               >
                 {scenarios
                   .filter((s) => s.id !== baseline.id)
@@ -434,7 +419,7 @@ export function ScenarioDiffView({
                     </option>
                   ))}
               </select>
-              <span className="text-[10px] text-slate-400">快照 {fmtTime(target.updatedAt)}</span>
+              <span className="shrink-0 text-[10px] text-slate-500">快照 {fmtTime(target.updatedAt)}</span>
             </label>
           </div>
         </div>
@@ -450,7 +435,7 @@ export function ScenarioDiffView({
                 <StatusDot status={overallTgt} label={overallTgt ? HEALTH_STATUS_LABEL[overallTgt] : '无数据'} />
               </div>
               <div className="text-xs text-slate-500">
-                {diff.metrics.length} 项指标 <b className="text-emerald-600">{improved} 改善</b> /{' '}
+                {diff.metrics.length} 项指标，{comparable} 项灯号可比 · <b className="text-emerald-600">{improved} 改善</b> /{' '}
                 <b className="text-slate-500">{flatCount} 持平</b> / <b className="text-red-600">{worsened} 恶化</b>
               </div>
               <div className="flex items-center gap-2 text-xs text-slate-500">
@@ -460,7 +445,7 @@ export function ScenarioDiffView({
                   format={(n) => `${n} 人`}
                 />
                 · 月成本
-                <DeltaText delta={diff.totals.costDelta} format={(n) => `${n}w`} />
+                <DeltaText delta={diff.totals.costDelta} format={fmtCost} />
                 · 缺口
                 <DeltaText delta={diff.totals.gapDelta} format={(n) => `${n} 人`} />
               </div>
@@ -496,16 +481,16 @@ export function ScenarioDiffView({
                   </div>
                   <div className="mt-1 flex items-baseline gap-2">
                     <span className={`text-2xl font-bold tabular-nums ${m.baselineStatus ? STATUS_STYLE[m.baselineStatus].text : 'text-slate-400'}`}>
-                      {fmt(m.baseline, m.unit)}
+                      {fmtMetric(m.baseline, m.unit)}
                     </span>
                     <span className="text-slate-300 text-sm">→</span>
                     <span className={`text-2xl font-bold tabular-nums ${m.targetStatus ? STATUS_STYLE[m.targetStatus].text : 'text-slate-400'}`}>
-                      {fmt(m.target, m.unit)}
+                      {fmtMetric(m.target, m.unit)}
                     </span>
                   </div>
                   <div className="mt-1 text-xs">
                     {m.comparable ? (
-                      <DeltaText delta={m.delta} format={(n) => `${n}${m.unit}`} />
+                      <DeltaText delta={m.delta} format={(n) => fmtMetric(n, m.unit)} />
                     ) : (
                       <span className="text-slate-400">无数据/不可比</span>
                     )}
@@ -519,7 +504,7 @@ export function ScenarioDiffView({
                   </button>
                   {openMetric === m.key && (
                     <div className="mt-2 rounded-xl border border-slate-100 bg-white/60 p-2.5">
-                      <MetricDetail key={m.key} bL2={bL2} tL2={tL2} onLocateDept={onLocateDept} />
+                      <MetricDetail metricKey={m.key} bL2={bL2} tL2={tL2} onLocateDept={onLocateDept} />
                     </div>
                   )}
                 </div>
@@ -564,7 +549,7 @@ export function ScenarioDiffView({
                     <th className="text-right px-2 py-2.5 font-medium">编制</th>
                     <th className="text-right px-2 py-2.5 font-medium">实际</th>
                     <th className="text-right px-2 py-2.5 font-medium">缺口</th>
-                    <th className="text-right px-2 py-2.5 font-medium">缺口成本</th>
+                    <th className="text-right px-2 py-2.5 font-medium">缺口成本<br />（万元/月）</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -617,7 +602,7 @@ export function ScenarioDiffView({
                             base={b?.gapCost}
                             target={t?.gapCost}
                             delta={d.delta.gapCost}
-                            format={(n) => `${n}w`}
+                            format={fmtCost}
                           />
                         </td>
                       </tr>
@@ -730,11 +715,11 @@ export function ScenarioDiffView({
               </div>
               <div className="rounded-2xl bg-white/70 backdrop-blur-xl border border-white/50 shadow-card p-4">
                 <div className="text-xs text-slate-500">月人力成本</div>
-                <div className="mt-1 text-xl font-bold tabular-nums text-slate-800 text-right">
-                  {fmtCost(bTotals.totalCost)} <span className="text-slate-300 text-sm">→</span> {fmtCost(tTotals.totalCost)}
+                <div className="mt-1 text-base font-bold tabular-nums text-slate-800 text-right">
+                  {formatMonthlyCostSide(bTotals)} <span className="text-slate-300 text-sm">→</span> {formatMonthlyCostSide(tTotals)}
                 </div>
                 <div className="text-[11px] tabular-nums">
-                  <DeltaText delta={diff.totals.costDelta} format={(n) => `${n}w`} />
+                  <DeltaText delta={diff.totals.costDelta} format={fmtCost} />
                 </div>
               </div>
               <div className="rounded-2xl bg-white/70 backdrop-blur-xl border border-white/50 shadow-card p-4">
@@ -744,13 +729,13 @@ export function ScenarioDiffView({
                   {formatGapCostSide(tTotals)}
                 </div>
                 <div className="text-[11px] tabular-nums">
-                  <DeltaText delta={diff.totals.gapCostDelta} format={(n) => `${n}w`} />
+                  <DeltaText delta={diff.totals.gapCostDelta} format={fmtCost} />
                 </div>
               </div>
             </div>
             <p className="mt-2 flex items-center gap-1 text-[10px] text-slate-400">
               <Users className="w-3 h-3" />
-              人员调动可点击定位；数据随场景实时派生，不持久化新增字段。
+              总人数按架构内真人去重。缺口只统计已配置编制覆盖的人员。人员调动可点击定位。
             </p>
           </section>
         </div>

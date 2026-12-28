@@ -33,7 +33,7 @@ describe('C03 real L3 → root totals → A/B DOM and generated xlsx', () => {
     expect(totals.totalGapCost).toBeNull(); expect(totals.gapCostIncomplete).toBe(true);
     const diff = computeScenarioDiff(s, s, DEFAULT_HEALTH_THRESHOLDS);
     expect(diff.totals.gapCostDelta).toBeNull();
-    const side = formatGapCostSide(totals); expect(side).toContain(`${known}w`); expect(side).toContain('已知小计');
+    const side = formatGapCostSide(totals); expect(side).toContain(`${known} 万元/月`); expect(side).toContain('已知小计');
     const view = render(<ScenarioDiffView open onClose={vi.fn()} baseline={s} target={s} scenarios={[s]} onSelectBaseline={vi.fn()} onSelectTarget={vi.fn()} onLocateDept={vi.fn()} onLocateEmployee={vi.fn()} onExportReport={vi.fn()} />);
     const label = [...view.container.querySelectorAll('div')].find(r => r.textContent === '缺口成本')!;
     const row = label.parentElement!;
@@ -42,7 +42,7 @@ describe('C03 real L3 → root totals → A/B DOM and generated xlsx', () => {
     mkdirSync(OUT, { recursive: true }); writeFileSync(`${OUT}/${name}.xlsx`, bytes);
     const wb = XLSX.read(bytes, { type: 'array' });
     const parsed = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets['缺口与成本汇总']);
-    const cost = parsed.find(r => r['项'] === '缺口成本(w)')!;
+    const cost = parsed.find(r => r['项'] === '缺口成本(万元/月)')!;
     expect(cost['基线']).toBe(side); expect(cost['目标']).toBe(side); expect(cost['Δ']).toBe('无数据/不可比');
     writeFileSync(`${OUT}/${name}.json`, JSON.stringify({ totals, l3: computeL3(s.departments, s.levelConfigs), dom: row.textContent, parsed }, null, 2));
   });
@@ -54,12 +54,12 @@ describe('C03 real L3 → root totals → A/B DOM and generated xlsx', () => {
     const view = render(<ScenarioDiffView open onClose={vi.fn()} baseline={b} target={t} scenarios={[b, t]} onSelectBaseline={vi.fn()} onSelectTarget={vi.fn()} onLocateDept={vi.fn()} onLocateEmployee={vi.fn()} onExportReport={vi.fn()} />);
     const row = [...view.container.querySelectorAll('div')].find(r => r.textContent === '缺口成本')!.parentElement!;
     expect(row.textContent).toContain(formatGapCostSide(computeScenarioTotals(s)));
-    expect(row.textContent).toContain('4w'); expect(row.textContent).toContain('无数据/不可比');
+    expect(row.textContent).toContain('4 万元/月'); expect(row.textContent).toContain('无数据/不可比');
     const bytes = await buildDiffExcelBytes('synthetic', b, t, diff, []);
     mkdirSync(OUT, { recursive: true }); writeFileSync(`${OUT}/${name}-${direction}.xlsx`, bytes);
     const wb = XLSX.read(bytes, { type: 'array' });
     const parsed = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets['缺口与成本汇总']);
-    const cost = parsed.find(r => r['项'] === '缺口成本(w)')!;
+    const cost = parsed.find(r => r['项'] === '缺口成本(万元/月)')!;
     expect(cost['基线']).toBe(formatGapCostSide(computeScenarioTotals(b)));
     expect(cost['目标']).toBe(formatGapCostSide(computeScenarioTotals(t)));
     expect(cost['Δ']).toBe('无数据/不可比');
@@ -85,12 +85,12 @@ describe('C03 real L3 → root totals → A/B DOM and generated xlsx', () => {
     expect(computeScenarioTotals(s).totalGapCost).toBe(0); expect(computeScenarioTotals(s).gapCostIncomplete).toBe(false);
     const view = render(<ScenarioDiffView open onClose={vi.fn()} baseline={s} target={s} scenarios={[s]} onSelectBaseline={vi.fn()} onSelectTarget={vi.fn()} onLocateDept={vi.fn()} onLocateEmployee={vi.fn()} onExportReport={vi.fn()} />);
     const row = [...view.container.querySelectorAll('div')].find(r => r.textContent === '缺口成本')!.parentElement!;
-    expect(row.textContent).toContain('0w'); expect(row.textContent).not.toContain('未估'); expect(row.textContent).not.toContain('不可比');
+    expect(row.textContent).toContain('0 万元/月'); expect(row.textContent).not.toContain('未估'); expect(row.textContent).not.toContain('不可比');
     const bytes = await buildDiffExcelBytes('synthetic', s, s, computeScenarioDiff(s, s), []);
     mkdirSync(OUT, { recursive: true }); writeFileSync(`${OUT}/true-zero-no-cost.xlsx`, bytes);
     const wb = XLSX.read(bytes, { type: 'array' });
     const parsed = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets['缺口与成本汇总']);
-    const cost = parsed.find(r => r['项'] === '缺口成本(w)')!;
-    expect(cost['基线']).toBe('0w'); expect(cost['目标']).toBe('0w'); expect(cost['Δ']).toBe(0);
+    const cost = parsed.find(r => r['项'] === '缺口成本(万元/月)')!;
+    expect(cost['基线']).toBe('0 万元/月'); expect(cost['目标']).toBe('0 万元/月'); expect(cost['Δ']).toBe(0);
   });
 });

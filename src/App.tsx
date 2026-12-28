@@ -28,7 +28,7 @@ import { expandDepartments, SearchMatch } from './utils/search';
 import { computePositionSummary } from './utils/analytics';
 import { computeMatchStates } from './utils/match';
 import { flattenAllPositions } from './components/positionUtils';
-import { uid, decodeStoredProject, PROJECT_STORAGE_KEY, listProjectBackups, orgprojFileName, summarizeProjectJson } from './utils/project';
+import { uid, hasBackupData, decodeStoredProject, PROJECT_STORAGE_KEY, listProjectBackups, orgprojFileName, summarizeProjectJson } from './utils/project';
 import { assignPrimary, indexPlacements, inspectPlacements, seedLegacyAssignments } from './utils/placement';
 import { moveEmployeesBetween, findDeptById, findEmployeeDept, checkDeptDeletion, removeDepartment, validateParent } from './utils/departments';
 import { moveDepartmentInTree } from './utils/departmentMove';
@@ -202,8 +202,20 @@ export default function App() {
   useEffect(() => { allEmployeesRef.current = allEmployeesFlat; }, [allEmployeesFlat]);
   const orgTemplatesRef = useRef(orgTemplates);
   useEffect(() => { orgTemplatesRef.current = orgTemplates; }, [orgTemplates]);
-  const currentSceneRef = useRef(project.currentScenarioId);
-  currentSceneRef.current = project.currentScenarioId;
+  const workspaceRevision = ws.workspaceRevision;
+  const currentSceneRef = useRef(workspaceRevision);
+  currentSceneRef.current = workspaceRevision;
+  useEffect(() => {
+    setVirtualDraft(null);
+    setDetailEmpId(null);
+    setBatchOpen(false);
+    setUnassignedOpen(false);
+    setHealthFocusDeptId(undefined);
+    setSearchHighlight(EMPTY_HIGHLIGHT);
+    setSearchOpen(false);
+    setPendingImport(null);
+    setPendingAction(null);
+  }, [workspaceRevision]);
 
   // 首次进入引导：localStorage 标记，默认未看过则展示（v2.0.3 P2-6）
   useEffect(() => {
@@ -318,31 +330,31 @@ export default function App() {
     if (gaps > 0) notes.push(`${gaps} 个部门层级断档（画布已用虚线标出）`);
     /*
      * v2.3.2：职级不在配置中的人必须当场说清。
-     * 此前是静默降级：卡片灰色、成本按 0 计、职级分布单独分档，用户只会觉得"数字不对"。
+     * 此前是静默降级：卡片灰色，无个人成本时金额未知、职级分布单独分档，用户只会觉得"数字不对"。
      */
     const missingLevels = findUnconfiguredLevels(employees, levelConfigs);
     if (missingLevels.length > 0) {
       const total = missingLevels.reduce((n, m) => n + m.count, 0);
       const shown = missingLevels.slice(0, 3).map((m) => m.level).join('、');
       notes.push(
-        `${total} 人的职级不在配置中（${shown}${missingLevels.length > 3 ? ' 等' : ''}）：颜色按灰色兜底、成本按 0 计`,
+        `${total} 人的职级不在配置中（${shown}${missingLevels.length > 3 ? ' 等' : ''}）：颜色按灰色兜底，无个人成本时金额未知`,
       );
     }
     return [...notes, ...extra];
   }, [levelConfigs]);
 
   const stageImport = useCallback((name: string, tree: Department[], employees: Employee[], notes: string[] = []) => {
-    if (currentSceneRef.current !== project.currentScenarioId) { showToast('读取期间场景已变化，请重新导入'); return; }
+    if (currentSceneRef.current !== workspaceRevision) { showToast('读取期间场景已变化，请重新导入'); return; }
     if (!employees.length && !tree.length) { showToast('文件无有效数据，当前场景未改变'); return; }
     const suffix = notes.length > 0 ? `（${notes.join('；')}）` : '';
     const apply = () => {
       if (!importWorkspace(name, tree, employees)) { showToast('保存失败，导入未应用'); return; }
-      showToast(`已导入「${name}」${suffix}，原场景已保留`);
+      showToast(`已导入「${name}」${suffix}`);
     };
     if (departments.length || allEmployeesFlat.length || assessments.length || positionAssignments.length) {
       setPendingImport({ name, departments: tree, employees, notes, scenarioId: project.currentScenarioId });
     } else apply();
-  }, [departments.length, allEmployeesFlat.length, assessments.length, positionAssignments.length, importWorkspace, project.currentScenarioId, showToast]);
+  }, [departments.length, allEmployeesFlat.length, assessments.length, positionAssignments.length, importWorkspace, project.currentScenarioId, showToast, workspaceRevision]);
 
   /**
    * 员工信息表 = **画布主结构来源**（v2.3.2）。
@@ -367,6 +379,7 @@ export default function App() {
       if (merged.warnings.length > 0) extra.push(`组织架构模板有 ${merged.warnings.length} 处提示（重传模板可查看）`);
       // v2.3.2：岗位两列并存且取值不一致时不静默 —— 明确告知以哪一列为准
       if (parsed.positionConflicts > 0) extra.push(`${parsed.positionConflicts} 行「岗位/岗位名称」取值不一致，已按「岗位」为准`);
+      if (parsed.reportingIssues > 0) extra.push(`${parsed.reportingIssues} 行直接上级无法唯一确认，请核对工号`);
       if (parsed.blankNameRows > 0) extra.push(`${parsed.blankNameRows} 行姓名为空`);
 
       stageImport(
@@ -390,8 +403,9 @@ export default function App() {
   const handleOrgTemplateUpload = useCallback(async (file: File) => {
     try {
       const templates = await parseOrgTemplateExcel(file);
+      if (currentSceneRef.current !== workspaceRevision) { showToast('读取期间场景已变化，请重新导入'); return; }
       const previous = orgTemplatesRef.current;
-      const pruned = pruneTemplateOnlyEmptyDepts(departments, previous);
+      const pruned = pruneTemplateOnlyEmptyDepts(departments, previous, templates);
       const merged = mergeOrgTemplates(pruned.departments, templates);
 
       const lines: string[] = [];
@@ -410,8 +424,10 @@ export default function App() {
         description: lines.join('\n'),
         scenarioId: project.currentScenarioId,
         apply: () => {
-          setDepartments(() => merged.departments);
-          setOrgTemplates(templates);
+          if (!setOrgTemplates(templates, merged.departments)) {
+            showToast('保存失败，组织架构模板未应用');
+            return;
+          }
           showToast(`已应用「${file.name}」：新增 ${merged.addedPaths.length} 个空部门，写入 ${merged.leaderDeptIds.length} 个负责人`);
         },
       });
@@ -419,7 +435,7 @@ export default function App() {
       console.error('解析组织架构文件失败:', error);
       showToast(getImportErrorMessage(error));
     }
-  }, [departments, project.currentScenarioId, setDepartments, setOrgTemplates, showToast]);
+  }, [departments, project.currentScenarioId, setOrgTemplates, showToast, workspaceRevision]);
 
   /** —— 部门/员工操作（历史感知） —— */
   const handleToggleExpand = useCallback((id: string) => {
@@ -805,30 +821,36 @@ export default function App() {
     showToast('画布已刷新');
   }, [setDepartments, showToast]);
 
-  const handleDiagnosticEmployeeFocus = useCallback((employeeId: string, deptId: string) => {
+  /** 搜索结果跳转：展开命中祖先链 + 滚动定位到实体 */
+  const handleSearchJump = useCallback((match: Pick<SearchMatch, 'type' | 'id' | 'ancestry'>) => {
     setReportOpen(false);
+    setScenarioDiffOpen(false);
+    setMgmtReportOpen(false);
     setView('canvas');
-    const chain = findDeptChain(departments, deptId) ?? [];
-    setDepartments((prev) => expandDepartments(prev, new Set(chain)));
-    setSearchHighlight({ deptIds: new Set(), empIds: new Set([employeeId]) });
+    setSearchHighlight({
+      deptIds: new Set(match.type === 'department' ? [match.id] : []),
+      empIds: new Set(match.type === 'employee' ? [match.id] : []),
+    });
+    setDepartments((prev) => expandDepartments(prev, new Set(match.ancestry)));
+    const attr = match.type === 'department' ? 'data-dept-id' : 'data-emp-id';
     let attempts = 0;
     const locate = () => {
-      const node = document.querySelector<HTMLElement>(`[data-emp-id="${CSS.escape(employeeId)}"]`);
-      if (node) node.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
+      const el = canvasRef.current?.querySelector<HTMLElement>(`[${attr}="${CSS.escape(match.id)}"]`);
+      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
       else if (++attempts < 30) requestAnimationFrame(locate);
     };
     requestAnimationFrame(locate);
-  }, [departments, setDepartments]);
-
-  /** 搜索结果跳转：展开命中祖先链 + 滚动定位到实体 */
-  const handleSearchJump = useCallback((match: SearchMatch) => {
-    setDepartments((prev) => expandDepartments(prev, new Set(match.ancestry)));
-    const attr = match.type === 'department' ? 'data-dept-id' : 'data-emp-id';
-    window.setTimeout(() => {
-      const el = document.querySelector<HTMLElement>(`[${attr}="${match.id}"]`);
-      el?.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
-    }, 80);
   }, [setDepartments]);
+
+  const handleDiagnosticEmployeeFocus = useCallback((employeeId: string, deptId: string) => {
+    handleSearchJump({ type: 'employee', id: employeeId, ancestry: findDeptChain(departments, deptId) ?? [] });
+  }, [departments, handleSearchJump]);
+
+  const handleLocateDept = useCallback((id: string) => {
+    const ancestry = findDeptChain(departments, id);
+    if (!ancestry) { showToast('该部门不在当前场景组织中，无法定位'); return; }
+    handleSearchJump({ type: 'department', id, ancestry });
+  }, [departments, handleSearchJump, showToast]);
 
   // 搜索弹窗关闭 / 清空高亮：用稳定回调（useCallback），避免引用变化导致 SearchModal
   // 的 effect 反复重置 query，从而清空用户已输入的中文关键词。
@@ -979,8 +1001,8 @@ export default function App() {
 
   const handleExportExcel = useCallback(async () => {
     try {
-      await exportToExcel(departments);
-      showToast('Excel 已导出');
+      const ok = await exportToExcel(departments);
+      showToast(ok ? 'Excel 已导出' : '已取消导出');
     } catch (error) {
       console.error('导出Excel失败:', error);
       showToast(`导出 Excel 失败：${error instanceof Error ? error.message : '未知错误'}`);
@@ -1121,11 +1143,10 @@ export default function App() {
   }, [setDepartments]);
 
   const handleReset = useCallback(() => {
-    if (confirm('确定要清空所有组织数据吗？（职级配置保留）')) {
-      resetWorkspace();
-      showToast('工作区已清空');
+    if (confirm(`确定清空当前场景「${currentScenario.name}」的组织、岗位、评分与任职记录吗？其他场景、组织模板和项目配置保留。`)) {
+      showToast(resetWorkspace() ? '已清空当前场景' : '快照或保存失败，未清空当前场景');
     }
-  }, [resetWorkspace, showToast]);
+  }, [currentScenario.name, resetWorkspace, showToast]);
 
   // 数据备份（导出 .orgproj）
   // v2.3.2：文件名带时间戳 —— 旧实现固定叫「组织架构项目.orgproj」，多次备份互相覆盖且无法分辨。
@@ -1153,11 +1174,11 @@ export default function App() {
       const summary = summarizeProjectJson(json);
       if (!summary) { showToast('恢复失败：文件不是有效的 .orgproj 项目文件'); return; }
       const ok = importProjectJson(json);
-      if (!ok) { showToast('恢复失败：文件无法写入本机存储，原工作区未改变'); return; }
+      if (!ok) { showToast('快照或保存失败，未替换原工作区'); return; }
       setProjectModalOpen(false);
       showToast(
         `已恢复「${summary.name}」：${summary.scenarioCount} 个场景 · ${summary.departmentCount} 个部门 · ` +
-        `${summary.employeeCount} 名员工 · ${summary.positionCount} 个岗位（原工作区已留快照）`,
+        `${summary.employeeCount} 名员工 · ${summary.positionCount} 个岗位`,
       );
     } catch (error) { showToast(error instanceof Error ? error.message : '项目读取失败'); }
   }, [importProjectJson, showToast]);
@@ -1172,7 +1193,7 @@ export default function App() {
   const handleRestoreBackup = useCallback((key: string) => {
     try {
       const ok = restoreProjectBackup(key);
-      showToast(ok ? '已恢复到所选快照（恢复前状态也已留快照）' : '恢复失败：该快照无法读取');
+      showToast(ok ? '已恢复到所选快照' : '快照读取、备份或保存失败，未替换原工作区');
     } catch (error) { showToast(error instanceof Error ? error.message : '恢复快照失败'); }
   }, [restoreProjectBackup, showToast]);
 
@@ -1184,24 +1205,6 @@ export default function App() {
   }, [flushCurrent]);
 
   // —— v2.2.0 胜任度接线 ——
-
-  /** 看板「点击部门卡 → 画布定位」：展开祖先链 + 滚动到节点（与差异视图 handleLocateDept 同心智）。 */
-  const handleCompetencyFocusDept = useCallback(
-    (deptId: string) => {
-      const chain = findDeptChain(departments, deptId);
-      if (!chain) {
-        showToast('该部门不在当前场景组织中，无法定位');
-        return;
-      }
-      setDepartments((prev) => expandDepartments(prev, new Set(chain)));
-      window.setTimeout(() => {
-        document
-          .querySelector<HTMLElement>(`[data-dept-id="${deptId}"]`)
-          ?.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
-      }, 80);
-    },
-    [departments, setDepartments, showToast],
-  );
 
   /** 批量评估保存（v2.3 M2）：
    *  - 显式适用范围：岗位评价绑定当前在职关系 relationId，通用评价不带岗位；
@@ -1283,7 +1286,7 @@ export default function App() {
     async (file: File) => {
       try {
         const rows = await parseAssessmentExcel(file, competencyModel);
-        if (currentSceneRef.current !== project.currentScenarioId) { showToast('读取期间场景已变化，请重新导入'); return; }
+        if (currentSceneRef.current !== workspaceRevision) { showToast('读取期间场景已变化，请重新导入'); return; }
         if (rows.length === 0) {
           showToast('评分文件无有效数据，请检查格式');
           return;
@@ -1357,7 +1360,7 @@ export default function App() {
         showToast(getImportErrorMessage(error));
       }
     },
-    [competencyModel, allEmployeesFlat, allPositions, setAssessments, showToast, project.currentScenarioId, assessments, activePrimaryByEmployee],
+    [competencyModel, allEmployeesFlat, allPositions, setAssessments, showToast, project.currentScenarioId, assessments, activePrimaryByEmployee, workspaceRevision],
   );
 
   /** v2.3 M4：导出岗位缺口清单（消费看板同一份派生结果，界面与 Excel 逐行一致） */
@@ -1472,19 +1475,19 @@ export default function App() {
   }, [duplicateScenario, project.currentScenarioId, showToast]);
 
   const handleOpenScenarioDiff = useCallback(() => {
+    const saved = flushCurrent();
+    if (!saved) { showToast('当前修改未保存，已停止对比。请先备份并检查保存状态。'); return; }
     setView('canvas');
-    flushCurrent();
-    const first = project.scenarios[0];
-    const baselineId = first?.id ?? '';
-    const cur = project.currentScenarioId;
+    const baselineId = saved.scenarios[0]?.id ?? '';
+    const cur = saved.currentScenarioId;
     const targetId =
       cur && cur !== baselineId
         ? cur
-        : (project.scenarios.find((s) => s.id !== baselineId)?.id ?? '');
+        : (saved.scenarios.find((s) => s.id !== baselineId)?.id ?? '');
     setDiffBaselineId(baselineId);
     setDiffTargetId(targetId);
     setScenarioDiffOpen(true);
-  }, [flushCurrent, project]);
+  }, [flushCurrent, showToast]);
 
   const handleSelectDiffBaseline = useCallback(
     (id: string) => {
@@ -1516,51 +1519,26 @@ export default function App() {
     [project, diffTargetId, currentScenario],
   );
 
-  /** 差异点回画布定位（部门）：展开祖先链 + 滚动到节点；不在当前场景 → toast 提示。 */
-  const handleLocateDept = useCallback(
-    (deptId: string) => {
-      const chain = findDeptChain(departments, deptId);
-      if (!chain) {
-        showToast('该部门不在当前场景组织中，无法定位');
-        return;
-      }
-      setDepartments((prev) => expandDepartments(prev, new Set(chain)));
-      window.setTimeout(() => {
-        document
-          .querySelector<HTMLElement>(`[data-dept-id="${deptId}"]`)
-          ?.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
-      }, 80);
-    },
-    [departments, setDepartments, showToast],
-  );
-
   /** 差异点回画布定位（员工）：按工号/记录 id 找到当前所属部门并定位；未入架构 → toast 提示。 */
   const handleLocateEmployee = useCallback(
     (employeeId: string) => {
-      const findIn = (depts: Department[]): { emp: Employee; deptId: string } | null => {
+      const matches: { id: string; deptId: string }[] = [];
+      const collect = (depts: Department[]) => {
         for (const d of depts) {
-          const emp = d.employees.find((e) => e.id === employeeId || e.employeeId === employeeId);
-          if (emp) return { emp, deptId: d.id };
-          const childHit = findIn(d.children);
-          if (childHit) return childHit;
+          for (const e of d.employees) {
+            if (employeeId && (e.id === employeeId || e.employeeId === employeeId)) matches.push({ id: e.id, deptId: d.id });
+          }
+          collect(d.children);
         }
-        return null;
       };
-      const found = findIn(departments);
-      if (!found) {
-        showToast('该员工未在当前场景架构中，无法定位');
+      collect(departments);
+      if (matches.length !== 1) {
+        showToast(matches.length ? '多条任职记录匹配，请按部门核对' : '该员工未在当前场景架构中，无法定位');
         return;
       }
-      const chain = findDeptChain(departments, found.deptId);
-      setDepartments((prev) => expandDepartments(prev, new Set(chain)));
-      const recordId = found.emp.id;
-      window.setTimeout(() => {
-        document
-          .querySelector<HTMLElement>(`[data-emp-id="${recordId}"]`)
-          ?.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
-      }, 80);
+      handleDiagnosticEmployeeFocus(matches[0].id, matches[0].deptId);
     },
-    [departments, setDepartments, showToast],
+    [departments, handleDiagnosticEmployeeFocus, showToast],
   );
 
   const handleUndo = useCallback(() => {
@@ -1583,6 +1561,9 @@ export default function App() {
 
   return (
     <div className="workspace-shell flex flex-col h-screen">
+      {ws.storageConflict && <div role="alert" className="bg-amber-100 px-4 py-2 text-sm text-amber-950">
+        其他窗口已更新项目，本页已停止保存。如需保留本页修改，请先导出 .orgproj 备份，再刷新加载最新项目。
+      </div>}
       {/*
         V2.4.0：原来这里常驻一条「人岗核对：N 项数据问题…」的琥珀色横幅。
         用户要求：它属于组织健康的诊断信息，放到「组织健康度」子界面里，不要一直占着主页面顶部。
@@ -1596,7 +1577,7 @@ export default function App() {
           } else showToast('保存失败，导入未应用');
         }}>保留原场景并导入</button>
       </>}>
-        {pendingImport && <div className="space-y-3 text-sm text-slate-700">
+        {pendingImport && <div className="space-y-3 text-sm text-slate-700 [overflow-wrap:anywhere]">
           <p>文件/模板：{pendingImport.name}</p>
           <p>新场景：{pendingImport.employees.filter((e) => !e.isVirtual).length} 名员工，{indexPlacements(pendingImport.departments).departments.size} 个部门，{indexPlacements(pendingImport.departments).positions.size} 个岗位。</p>
           {pendingImport.notes.length > 0 && <p role="status">导入提示：{pendingImport.notes.join('；')}。</p>}
@@ -1660,6 +1641,9 @@ export default function App() {
       <div className="flex flex-1 overflow-hidden">
         <div className={`workspace-sidebar-container ${sidebarHidden ? 'hidden' : 'flex'}`}>
         <Sidebar
+          key={workspaceRevision}
+          canvasActive={view === 'canvas'}
+          canBackup={hasBackupData(project) || departments.length > 0 || allEmployeesFlat.length > 0}
           onEmployeeFileUpload={handleEmployeeFileUpload}
           onOrgTemplateUpload={handleOrgTemplateUpload}
           onExportPng={handleExportPng}
@@ -1686,7 +1670,7 @@ export default function App() {
         >
           {/* V2.4.0：「岗位与编制」是**页面级**子界面 —— 占用整个画布区，而不是弹窗 */}
           {boardOpen ? (
-            <LazyView label="PositionBoardPage"><PositionBoardPage
+            <LazyView label="PositionBoardPage"><PositionBoardPage key={workspaceRevision}
               onBack={() => setView('canvas')}
               projectName={project.name}
               scenario={currentScenario}
@@ -1703,10 +1687,10 @@ export default function App() {
               onArchivePosition={handleArchivePosition}
               onAssignEmployee={handleAssignEmployeeToPosition}
               onToast={showToast}
-              onLocateDept={(deptId) => { setView('canvas'); handleCompetencyFocusDept(deptId); }}
+              onLocateDept={handleLocateDept}
             /></LazyView>
           ) : view === 'health' ? (
-            <LazyView label="HealthPage"><HealthPage
+            <LazyView label="HealthPage"><HealthPage key={workspaceRevision}
             healthThresholds={project.healthThresholds ?? DEFAULT_HEALTH_THRESHOLDS}
             onHealthThresholdsChange={ws.updateHealthThresholds}
             onDepartmentTypeChange={handleDepartmentTypeChange}
@@ -1724,12 +1708,13 @@ export default function App() {
             onSetPositionHeadcount={handleSetPositionHeadcount}
             positionSummaries={positionSummaries}
             onExportReport={handleOpenReport}
+            onDuplicateCurrentForComparison={handleDuplicateForComparison}
             currentScenarioName={currentScenario?.name ?? "场景"}
             scenarios={project.scenarios}
             onOpenScenarioDiff={handleOpenScenarioDiff}
             /></LazyView>
           ) : view === 'competency' ? (
-            <LazyView label="CompetencyPage"><CompetencyPage
+            <LazyView label="CompetencyPage"><CompetencyPage key={workspaceRevision}
             open={view === 'competency'}
             onClose={() => setView('canvas')}
             competencySummaries={competencySummaries}
@@ -1737,7 +1722,7 @@ export default function App() {
             departments={departments}
             allEmployees={allEmployeesFlat}
             allPositions={allPositions}
-            onFocusDept={handleCompetencyFocusDept}
+            onFocusDept={handleLocateDept}
             onOpenDetail={(empId) => setDetailEmpId(empId)}
             onStartBatch={() => setBatchOpen(true)}
             onOpenModelConfig={() => setModelOpen(true)}
@@ -1749,7 +1734,7 @@ export default function App() {
             confirmedNotCompetent={confirmedNotCompetent}
             /></LazyView>
           ) : (
-          <OrgChart
+          <OrgChart key={workspaceRevision}
             departments={departments}
             onToggleExpand={handleToggleExpand}
             onUpdateDepartment={handleUpdateDepartment}
@@ -1919,12 +1904,12 @@ export default function App() {
         open={samplePickerOpen}
         onClose={() => setSamplePickerOpen(false)}
         onLoadTemplate={handleLoadIndustryTemplate}
-        onToast={showToast}
       />
 
       {/* —— v2.2.0 胜任度：看板抽屉 / 批量评估 / 详情 / 维度配置 —— */}
       {/* v2.3 M4：岗位缺口清单（当前场景直读；与看板同一派生口径） */}
-      {batchOpen && <LazyView label="BatchAssessmentModal"><BatchAssessmentModal
+      {batchOpen && <LazyView label="BatchAssessmentModal"><BatchAssessmentModal key={workspaceRevision}
+        competencyContextFor={competencyContextFor}
         open={batchOpen}
         onClose={() => setBatchOpen(false)}
         departments={departments}

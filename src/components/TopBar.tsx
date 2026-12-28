@@ -41,17 +41,18 @@ interface TopBarProps {
 }
 
 function SaveIndicator({ saveState, lastSavedAt }: { saveState: SaveState; lastSavedAt: string | null }) {
-  switch (saveState) {
-    case 'unsaved':
-      return <span className="inline-flex items-center gap-1 text-[10px] text-amber-600"><span className="w-1.5 h-1.5 rounded-full bg-amber-500" />未保存更改</span>;
-    case 'saving':
-      return <span className="inline-flex items-center gap-1 text-[10px] text-slate-500"><span className="w-1.5 h-1.5 rounded-full bg-slate-400 animate-pulse" />保存中…</span>;
-    case 'failed':
-      return <span className="inline-flex items-center gap-1 text-[10px] text-red-600"><span className="w-1.5 h-1.5 rounded-full bg-red-500" />保存失败</span>;
-    case 'saved':
-    default:
-      return <span className="inline-flex items-center gap-1 text-[10px] text-emerald-600"><span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />已保存{lastSavedAt ? ` ${lastSavedAt}` : ''}</span>;
-  }
+  const state = {
+    unsaved: { text: '未保存更改', color: 'text-amber-800' },
+    saving: { text: '保存中…', color: 'text-slate-600' },
+    failed: { text: '保存失败', color: 'text-red-700' },
+    saved: { text: lastSavedAt ? `已保存 ${lastSavedAt}` : '已保存', color: 'text-emerald-700' },
+  }[saveState];
+  return (
+    <span role="status" aria-atomic="true" className={`inline-flex items-center gap-1 text-xs font-medium tabular-nums whitespace-nowrap ${state.color}`}>
+      <span className={`w-1.5 h-1.5 rounded-full bg-current ${saveState === 'saving' ? 'animate-pulse' : ''}`} />
+      {state.text}
+    </span>
+  );
 }
 
 export function TopBar({

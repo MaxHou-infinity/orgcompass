@@ -21,7 +21,7 @@ const depts: Department[] = [{ id: 'root', name: '技术部', level: 1, employee
 const employees = [manager, worker, outsider];
 function batch() {
   const onSave = vi.fn();
-  render(<BatchAssessmentModal open onClose={vi.fn()} departments={depts} allEmployees={employees} allPositions={[]} competencyModel={DEFAULT_COMPETENCY_MODEL} assessments={[]} onSave={onSave} onImportExcel={vi.fn()} />);
+  render(<BatchAssessmentModal open onClose={vi.fn()} departments={depts} allEmployees={employees} allPositions={[]} competencyModel={DEFAULT_COMPETENCY_MODEL} competencyContextFor={() => ({})} assessments={[]} onSave={onSave} onImportExcel={vi.fn()} />);
   // v2.3 M2：岗位评价默认只覆盖已套岗人员；本组用例未套岗 → 显式选择「通用评价」范围
   fireEvent.click(screen.getByRole('button', { name: '通用评价' }));
   return onSave;

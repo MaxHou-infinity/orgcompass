@@ -233,7 +233,7 @@ def run() -> int:
             app.page.click('button:has-text("按岗位")')
             app.page.wait_for_timeout(500)
             merged = app.page.locator('[data-position-name-row]:has-text("分布在")')
-            rep.check("存在跨部门同名岗位的聚合行（真实数据）", merged.count() > 0, f"{merged.count()} 行")
+            rep.check("存在跨部门同名岗位的聚合行", merged.count() > 0, f"{merged.count()} 行")
             app.screenshot(f"{SHOTS}/12-board-position.png", PAGE)
             app.page.click('button:has-text("按部门")')
             app.page.wait_for_timeout(400)
@@ -245,9 +245,33 @@ def run() -> int:
             )
             rep.check("900px 宽下子界面无横向溢出", over2 <= 1, f"超出 {over2}px")
             app.screenshot(f"{SHOTS}/13-board-narrow.png", PAGE)
+            # 桌面最小窗口。不能只查 document 宽度，表格容器自己也可能发生横向滚动。
+            app.page.set_viewport_size({"width": 960, "height": 640})
+            dismiss = app.page.get_by_role("button", name="关闭隐私说明")
+            if dismiss.count():
+                dismiss.click()
+            expand = app.page.get_by_role("button", name="展开侧栏")
+            if expand.count():
+                expand.click()
+            table = app.page.locator(f"{PAGE} table")
+            rep.check("960px 展开侧栏后表头不拆行", table.evaluate("""table =>
+                [...table.querySelectorAll('th')].every(th => {
+                  const range = document.createRange();
+                  range.selectNodeContents(th);
+                  return range.getClientRects().length === 1 && th.scrollWidth <= th.clientWidth + 1;
+                })"""))
+            first = table.locator("[data-position-row]").first
+            for action in ("套岗", "编辑", "删除"):
+                button = first.get_by_role("button", name=action, exact=True)
+                hit = button.evaluate("""button => {
+                  const b = button.getBoundingClientRect();
+                  const target = document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2);
+                  return b.left >= 0 && b.right <= innerWidth && button.contains(target);
+                }""")
+                rep.check(f"960px 首行「{action}」完整可见且能点中", hit)
             app.page.set_viewport_size({"width": 1600, "height": 1100})
             app.page.wait_for_timeout(500)
-            app.page.click('button:has-text("返回画布")')
+            app.page.get_by_role("button", name="返回画布", exact=True).click()
             app.page.wait_for_timeout(500)
 
         rep.case("E 岗位与编制子界面几何", case_board_page)
@@ -288,7 +312,7 @@ def run() -> int:
                 rep.check(f"「{label}」打开时画布让位", g["canvas"] == 0, f"残留部门卡 {g['canvas']}")
                 rep.check(f"「{label}」子页面无横向溢出", g["overflow"] <= 1, f"超出 {g['overflow']}px")
                 app.screenshot(f"{SHOTS}/22-page-{name}.png", f'[data-page="{name}"]')
-                app.page.click('button:has-text("返回画布")')
+                app.page.get_by_role("button", name="返回画布", exact=True).click()
                 app.page.wait_for_timeout(500)
 
             if len(geom) == 3:
@@ -324,7 +348,7 @@ def run() -> int:
 
         # ── G. 「无明确岗位」常驻提示位（用派生种子，不改动真实数据）──
         def case_positionless_banner() -> None:
-            seed = json.loads(load_seed())
+            seed = json.loads(load_seed(browser))
             sc = next(x for x in seed["scenarios"] if x["id"] == seed["currentScenarioId"])
             victims: list[dict] = []
 

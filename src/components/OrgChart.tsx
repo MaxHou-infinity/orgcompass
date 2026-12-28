@@ -452,7 +452,7 @@ function EmptyStateHero({ onDownloadTemplate, onOpenSamplePicker }: {
             onClick={onDownloadTemplate}
             className="px-5 py-2.5 rounded-xl bg-white border border-slate-200 text-slate-600 font-medium hover:bg-slate-50 transition-all"
           >
-            下载空白模板
+            下载员工示例表
           </button>
         </div>
       </div>

@@ -1,8 +1,8 @@
+import { saveFile } from './tauri';
 import { mapSuccessorImportRows } from './succession';
 import { Employee, Department, OrgTemplate, Position, CompetencyModel } from '../types';
 import type { WorkBook } from 'xlsx';
 import { uid } from './project';
-import { findEmployeeDept } from './departments';
 
 /** 懒加载 xlsx（体积 ~400KB，仅在上传/导出时按需加载） */
 let xlsxModule: typeof import('xlsx') | null = null;
@@ -199,7 +199,7 @@ export function cellDateString(value: unknown): string | undefined {
 function assertNoDuplicatePositions(rows: PositionImportRow[]): void {
   const seen = new Set<string>();
   for (const row of rows) {
-    const key = `${row.deptPath.join('/')}::${row.name}`;
+    const key = JSON.stringify([row.deptPath, row.name]);
     if (seen.has(key)) {
       throw new ExcelImportError(
         'invalid-structure',
@@ -349,8 +349,8 @@ export function mapEmployeeRows(rows: Record<string, unknown>[]): Employee[] {
     };
     if (!emp.title) delete emp.title;
     // ── v2.1.1 富字段（可选列，缺省降级为 undefined，不填 0）──
-    // 个人成本
-    const cost = cellNumber(row['个人成本']);
+    // 新旧表头均按万元/月读取，历史值不按大小猜测单位。
+    const cost = cellNumber(row['个人成本（万元/月）'] ?? row['个人成本']);
     if (cost !== undefined) emp.cost = cost;
     // 目标职级
     const targetLevel = cellString(row['目标职级']).trim();
@@ -378,27 +378,23 @@ export function countPositionConflicts(rows: Record<string, unknown>[]): number 
   return conflicts;
 }
 
-/**
- * 把「直接上级」解析为 reportsToEmployeeId（统一指向被汇报人的内部 id）。
- * - 优先按「直接上级工号」（employeeId）匹配，兜底「直接上级姓名」；
- * - 两者都按本批导入的员工 id 解析；工号/姓名均无法命中时，若提供了工号则保留字面值（避免丢引用），否则 undefined。
- */
+/** 指定工号时仅匹配工号；只给姓名时要求唯一。歧义和缺失交给汇报线核对，不猜测上级。 */
 export function resolveReportsToEmployeeIds(employees: Employee[]): Employee[] {
-  const byEmployeeId = new Map<string, string>(); // employeeId -> id
-  const byName = new Map<string, string>(); // name -> id（同名取首个，不静默）
+  const byNumber = new Map<string, string | null>();
+  const byName = new Map<string, string | null>();
   for (const e of employees) {
-    if (e.employeeId) byEmployeeId.set(e.employeeId, e.id);
-    if (e.name && !byName.has(e.name)) byName.set(e.name, e.id);
+    if (e.isVirtual) continue;
+    for (const [index, key] of [[byNumber, e.employeeId], [byName, e.name]] as const) {
+      if (key) index.set(key, index.has(key) ? null : e.id);
+    }
   }
-  return employees.map((e) => {
-    const row = e as EmployeeImportRow;
-    if (e.reportsToEmployeeId) return e; // 已显式设置则不覆盖
-    const byId = row._reportsToId ? byEmployeeId.get(row._reportsToId) : undefined;
-    const resolved = byId ?? (row._reportsToName ? byName.get(row._reportsToName) : undefined);
-    if (resolved) return { ...e, reportsToEmployeeId: resolved };
-    // 工号提供了但未在批次内命中 → 保留字面工号作为悬空引用（不丢信息）
-    if (row._reportsToId) return { ...e, reportsToEmployeeId: row._reportsToId };
-    return e;
+  return employees.map((row: EmployeeImportRow): Employee => {
+    if (row.reportsToEmployeeId || (!row._reportsToId && !row._reportsToName)) return row;
+    const resolved = row._reportsToId ? byNumber.get(row._reportsToId) : byName.get(row._reportsToName!);
+    if (resolved) return { ...row, reportsToEmployeeId: resolved };
+    // 不把姓名当作 ID，避免与其他人的工号碰撞。null 表示多条记录命中。
+    const reportingIssue = resolved === undefined ? '引用不存在' : row._reportsToId ? '冲突汇报' : '重名无法匹配';
+    return { ...row, reportingIssue };
   });
 }
 
@@ -429,6 +425,7 @@ export interface EmployeeImportResult {
   employees: Employee[];
   positionConflicts: number;
   blankNameRows: number;
+  reportingIssues: number;
 }
 
 export async function parseEmployeeExcel(file: File): Promise<EmployeeImportResult> {
@@ -438,6 +435,7 @@ export async function parseEmployeeExcel(file: File): Promise<EmployeeImportResu
     employees,
     positionConflicts: countPositionConflicts(rows),
     blankNameRows: employees.filter((e) => !e.name).length,
+    reportingIssues: employees.filter((e) => e.reportingIssue).length,
   };
 }
 
@@ -473,7 +471,9 @@ export function mapPositionRows(rows: Record<string, unknown>[]): PositionImport
       cellString(row['四级部门']),
       cellString(row['五级部门']),
       cellString(row['六级部门']),
-    ].filter((n) => Boolean(n));
+    ].map((n) => n.trim());
+    // 只裁掉尾部空列，保留中间的声明层级。
+    while (deptPath.length && !deptPath[deptPath.length - 1]) deptPath.pop();
     out.push({
       deptPath,
       name,
@@ -648,13 +648,17 @@ export function collectAllPositions(depts: Department[]): Position[] {
 
 // ───────────────────────── 部门树构建 / 组织模板补充层（v2.3.2） ─────────────────────────
 
-/** 部门去重键：**层级 + 名称**（沿用既有口径：同名同层级复用同一节点，避免同一部门出现两个节点）。 */
-const deptKey = (level: number, name: string) => `${level}-${name}`;
+/** 数组按声明层级留空，序列化后作为键。部门名里的斜杠不作为分隔符。 */
+function extendDeptPath(prefix: string[], { level, name }: { level: number; name: string }): string[] {
+  const path = [...prefix];
+  while (path.length < level - 1 && path.length < 6) path.push('');
+  path.push(name);
+  return path;
+}
 
 interface DeptRegistry {
-  /** (层级-名称) → 部门 */
-  byKey: Map<string, Department>;
-  /** 部门 id → 部门 */
+  /** 已有树中完全相同的路径记为 null，不用最后一个同名节点覆盖前一个。 */
+  byPath: Map<string, Department | null>;
   byId: Map<string, Department>;
 }
 
@@ -664,7 +668,7 @@ interface DeptRegistry {
  * v2.3.2 关键修复：**列位置即声明层级，留空不压缩**。
  * 旧实现把非空单元格按 1、2、3… 顺次编号，于是「一级=技术部、二级=空、三级=前端组」
  * 被压成 技术部 > 前端组(L2)；而组织架构模板同一行仍按 L3 建节点 → 同一部门出现两个节点
- * （一个装着人、一个空着）。改为按列位置声明层级后，两侧的 deptKey 一致，重复节点自然消失，
+ * （一个装着人、一个空着）。改为按列位置声明层级后，两侧的路径一致，重复节点自然消失，
  * 且「向上无归属」这件事可以被如实识别出来（见 deptLevel.ts 的断档判定）。
  */
 export function declaredDeptCells(source: {
@@ -675,21 +679,23 @@ export function declaredDeptCells(source: {
     .filter((c) => Boolean(c.name) && c.name !== 'undefined');
 }
 
-/** 获取或创建部门节点。已存在的节点**不重复创建、也不被重新挂父**（沿用既有口径）。 */
+/** 只合并父路径、声明层级与名称均相同的部门。 */
 function ensureDept(
   reg: DeptRegistry,
-  name: string,
-  level: number,
+  path: string[],
   parentId: string | undefined,
 ): { dept: Department; created: boolean } {
-  const key = deptKey(level, name);
-  const existing = reg.byKey.get(key);
+  const key = JSON.stringify(path);
+  const existing = reg.byPath.get(key);
+  if (existing === null) throw new ExcelImportError('invalid-structure', `部门路径「${path.join('/')}」无法唯一匹配，请核对同级同名部门`);
   if (existing) return { dept: existing, created: false };
+  const level = path.length;
+  const name = path[level - 1];
   const dept: Department = {
     id: uid('dept'), name, level, parentId,
     children: [], employees: [], expanded: level <= 3, positions: [],
   };
-  reg.byKey.set(key, dept);
+  reg.byPath.set(key, dept);
   reg.byId.set(dept.id, dept);
   return { dept, created: true };
 }
@@ -742,12 +748,12 @@ function applyOrgTemplates(reg: DeptRegistry, templates: OrgTemplate[]): OrgTemp
   for (const tpl of templates) {
     const cells = declaredDeptCells(tpl);
     if (cells.length === 0) continue;
-    const path: string[] = [];
+    let path: string[] = [];
     const resolved: { level: number; dept: Department }[] = [];
     let parentId: string | undefined;
 
     for (const cell of cells) {
-      path.push(cell.name);
+      path = extendDeptPath(path, cell);
       const otherLevels = levelsByName.get(cell.name);
       if (otherLevels && !otherLevels.has(cell.level)) {
         report.warnings.push(
@@ -755,7 +761,7 @@ function applyOrgTemplates(reg: DeptRegistry, templates: OrgTemplate[]): OrgTemp
           `已按模板新增一个 L${cell.level} 部门；请确认以哪份数据为准`,
         );
       }
-      const { dept, created } = ensureDept(reg, cell.name, cell.level, parentId);
+      const { dept, created } = ensureDept(reg, path, parentId);
       if (created) {
         report.addedPaths.push(path.join('/'));
         noteLevel(dept.name, dept.level);
@@ -816,15 +822,19 @@ export interface OrgTemplateMergeResult extends OrgTemplateApplyReport {
  */
 export function mergeOrgTemplates(tree: Department[], templates: OrgTemplate[]): OrgTemplateMergeResult {
   const clone = structuredClone(tree);
-  const reg: DeptRegistry = { byKey: new Map(), byId: new Map() };
-  const walk = (depts: Department[]) => {
+  const reg: DeptRegistry = { byPath: new Map(), byId: new Map() };
+  const walk = (depts: Department[], prefix: string[], parentId?: string) => {
     for (const d of depts) {
-      reg.byKey.set(deptKey(d.level, d.name), d);
+      // 以实际树为准，兼容没有 parentId 镜像的旧项目。
+      if (d.parentId !== parentId) d.parentId = parentId;
+      const path = extendDeptPath(prefix, d);
+      const key = JSON.stringify(path);
+      reg.byPath.set(key, reg.byPath.has(key) ? null : d);
       reg.byId.set(d.id, d);
-      walk(d.children);
+      walk(d.children, path, d.id);
     }
   };
-  walk(clone);
+  walk(clone, []);
   const report = applyOrgTemplates(reg, templates);
   return { ...report, departments: sortDeptTree(relinkTree(reg)) };
 }
@@ -834,37 +844,38 @@ export interface OrgTemplatePruneResult {
   removedPaths: string[];
 }
 
-/** 模板行的「名称路径」集合（用于判断某个部门是否由组织模板声明过）。 */
-function templatePathSet(templates: OrgTemplate[]): Set<string> {
+/** 新模板中仍在使用的父路径也要保留，避免反复生成 ID。 */
+function templatePathSet(templates: OrgTemplate[], includeParents = false): Set<string> {
   const set = new Set<string>();
   for (const tpl of templates) {
-    const cells = declaredDeptCells(tpl);
-    if (cells.length > 0) set.add(cells.map((c) => c.name).join('/'));
+    let path: string[] = [];
+    for (const cell of declaredDeptCells(tpl)) {
+      path = extendDeptPath(path, cell);
+      if (includeParents) set.add(JSON.stringify(path));
+    }
+    if (path.length) set.add(JSON.stringify(path));
   }
   return set;
 }
 
-/**
- * v2.3.2：收回**上一份组织模板**留下的空部门（「可替换」语义）。
- *
- * 只回收同时满足两条的部门：① 整棵子树没有任何员工；② 名称路径出现在上一份模板里。
- * 因此「有人或有子部门的部门」「用户手工新建的部门」「员工表带来的部门」都不会被误删。
- * 效果：重传模板 = 「员工表 + 新模板」，而不是「员工表 + 旧模板 + 新模板」无限叠加。
- */
+/** 只回收已从补充表移除、没有人员、子树或配置的空部门。 */
 export function pruneTemplateOnlyEmptyDepts(
   tree: Department[],
   previousTemplates: OrgTemplate[],
+  nextTemplates: OrgTemplate[] = [],
 ): OrgTemplatePruneResult {
   const removedPaths: string[] = [];
   const removable = templatePathSet(previousTemplates);
   if (removable.size === 0) return { departments: tree, removedPaths };
-
+  for (const key of templatePathSet(nextTemplates, true)) removable.delete(key);
   const prune = (depts: Department[], prefix: string[]): Department[] => {
     const kept: Department[] = [];
     for (const d of depts) {
-      const path = [...prefix, d.name];
+      const path = extendDeptPath(prefix, d);
       const children = prune(d.children, path);
-      if (d.employees.length === 0 && children.length === 0 && removable.has(path.join('/'))) {
+      const configured = d.positions?.length || d.headcount !== undefined || d.defaultManagementType ||
+        d.leaderId || d.leaderName || d.leaderType;
+      if (!configured && d.employees.length === 0 && children.length === 0 && removable.has(JSON.stringify(path))) {
         removedPaths.push(path.join('/'));
         continue;
       }
@@ -884,13 +895,14 @@ export interface PositionInheritResult {
 }
 
 /** 部门名称路径 → (岗位名 → Position) 索引。 */
-function indexPositionsByPath(tree: Department[]): Map<string, Map<string, Position>> {
-  const out = new Map<string, Map<string, Position>>();
+function indexPositionsByPath(tree: Department[]): Map<string, Map<string, Position> | null> {
+  const out = new Map<string, Map<string, Position> | null>();
   const walk = (depts: Department[], prefix: string[]) => {
     for (const d of depts) {
-      const path = [...prefix, d.name].join('/');
-      out.set(path, new Map((d.positions ?? []).map((p) => [p.name, p])));
-      walk(d.children, [...prefix, d.name]);
+      const path = extendDeptPath(prefix, d);
+      const key = JSON.stringify(path);
+      out.set(key, out.has(key) ? null : new Map((d.positions ?? []).map((p) => [p.name, p])));
+      walk(d.children, path);
     }
   };
   walk(tree, []);
@@ -919,8 +931,9 @@ export function inheritPositionSetup(tree: Department[], previous: Department[])
 
   const walk = (depts: Department[], prefix: string[]) => {
     for (const d of depts) {
-      const path = [...prefix, d.name].join('/');
-      const prev = prevIndex.get(path);
+      const path = extendDeptPath(prefix, d);
+      const prev = prevIndex.get(JSON.stringify(path));
+      if (prev === null) throw new ExcelImportError('invalid-structure', `部门路径「${path.join('/')}」无法唯一匹配，无法沿用岗位配置`);
       if (prev) {
         d.positions ??= [];
         for (const p of d.positions) {
@@ -951,7 +964,7 @@ export function inheritPositionSetup(tree: Department[], previous: Department[])
           restored++;
         }
       }
-      walk(d.children, [...prefix, d.name]);
+      walk(d.children, path);
     }
   };
   walk(clone, []);
@@ -973,50 +986,30 @@ export function buildDepartmentTree(
   orgTemplates: OrgTemplate[],
   positionRows: PositionImportRow[] = [],
 ): Department[] {
-  const reg: DeptRegistry = { byKey: new Map(), byId: new Map() };
+  const reg: DeptRegistry = { byPath: new Map(), byId: new Map() };
 
-  // ① 员工部门 → 主结构
-  for (const emp of employees) {
-    let parentId: string | undefined;
+  // ① 建树时记录实际命中的节点，套岗时不再按名称寻找或退回父部门。
+  const placements = employees.map((emp) => {
+    let matchedDept: Department | undefined;
+    let path: string[] = [];
     for (const cell of declaredDeptCells(emp)) {
-      const { dept } = ensureDept(reg, cell.name, cell.level, parentId);
-      parentId = dept.id;
+      path = extendDeptPath(path, cell);
+      matchedDept = ensureDept(reg, path, matchedDept?.id).dept;
     }
-  }
+    return matchedDept;
+  });
 
   // ② 组织架构模板 → 补充层（补空部门 + 负责人）
   applyOrgTemplates(reg, orgTemplates);
 
   const rootDepts = relinkTree(reg);
 
-  /** 按部门路径（一级~六级名称）解析到具体部门；找不到返回 undefined。 */
-  const findDeptByDeptPath = (path: string[]): Department | undefined => {
-    if (path.length === 0) return undefined;
-    // 优先按「列位置 = 层级」精确命中（岗位表路径沿用压缩口径）
-    let found: Department | undefined;
-    for (let i = 0; i < path.length; i++) {
-      found = reg.byKey.get(deptKey(i + 1, path[i]));
-      if (!found) break;
-    }
-    if (found) return found;
-    // 兜底：按名称从根逐级下钻（覆盖层级断档等非压缩路径）
-    let siblings = rootDepts;
-    let node: Department | undefined;
-    for (const name of path) {
-      const hit = siblings.find((d) => d.name === name);
-      if (!hit) return undefined;
-      node = hit;
-      siblings = hit.children;
-    }
-    return node;
-  };
-
   // ③ 岗位表先行：把「岗位表 sheet」解析出的岗位按部门路径落到对应部门（先建岗）
   const createdPositions = new Set<string>(); // 去重，防重复建岗
   // deptId -> (岗位名 -> Position)，供员工套岗「只查不建」
   const positionByName = new Map<string, Map<string, Position>>();
   for (const row of positionRows) {
-    const dept = findDeptByDeptPath(row.deptPath);
+    const dept = reg.byPath.get(JSON.stringify(row.deptPath));
     if (!dept || createdPositions.has(`${dept.id}::${row.name}`)) continue;
     const now = new Date().toISOString();
     const pos: Position = {
@@ -1041,28 +1034,9 @@ export function buildDepartmentTree(
     m.set(pos.name, pos);
   }
 
-  // ④ 员工归属 + 套岗（沿树路径逐级精确匹配）
-  for (const emp of employees) {
-    const cells = declaredDeptCells(emp);
-    if (cells.length === 0) continue; // 没有部门的员工不强行入树 → 进「未入架构员工」
-
-    // 从根部门开始，逐级在 children 中按名称精确查找
-    let matchedDept: Department | undefined;
-    let candidates: Department[] = rootDepts;
-    for (const { name } of cells) {
-      const found = candidates.find((dept) => dept.name === name);
-      if (!found) break;
-      matchedDept = found;
-      candidates = found.children;
-    }
-
-    // 兜底：路径未完全匹配时，按 (最后一级的**声明层级**, 最后一级名称) 查找
-    // （v2.3.2：不再用「非空单元格个数」当层级，否则断档行会查错层级）
-    if (!matchedDept) {
-      const last = cells[cells.length - 1];
-      matchedDept = reg.byKey.get(deptKey(last.level, last.name));
-    }
-
+  // ④ 无部门的员工保留在名册，进入「未入架构员工」。
+  for (const [i, emp] of employees.entries()) {
+    const matchedDept = placements[i];
     if (!matchedDept) continue;
     matchedDept.employees.push(emp);
 
@@ -1105,7 +1079,7 @@ const DEPT_PATH_COLUMNS = ['一级部门', '二级部门', '三级部门', '四�
 /** 当前方案树中每个部门的完整路径（根在前）。只用于导出派生，不回写员工字段。 */
 export function currentTreeDeptPaths(depts: Department[], prefix: string[] = [], acc: Map<string, string[]> = new Map()): Map<string, string[]> {
   for (const d of depts) {
-    const path = [...prefix, d.name];
+    const path = extendDeptPath(prefix, d);
     acc.set(d.id, path);
     if (d.children.length > 0) currentTreeDeptPaths(d.children, path, acc);
   }
@@ -1126,57 +1100,30 @@ export function pathToDeptColumns(path: string[]): Record<(typeof DEPT_PATH_COLU
  */
 export async function buildOrgExcelBytes(departments: Department[]): Promise<Uint8Array> {
   const XLSX = await loadXlsx();
-  const collectAllEmployees = (depts: Department[]): Employee[] => {
-    let result: Employee[] = [];
-    depts.forEach(dept => {
-      result = result.concat(dept.employees);
-      result = result.concat(collectAllEmployees(dept.children));
-    });
-    return result;
+  const paths = currentTreeDeptPaths(departments);
+  const data: Record<string, string>[] = [];
+  const orgData: Record<string, string>[] = [];
+  const collect = (depts: Department[]) => {
+    for (const dept of depts) {
+      const columns = pathToDeptColumns(paths.get(dept.id)!);
+      for (const emp of dept.employees) {
+        if (emp.isVirtual) continue;
+        data.push({ 姓名: emp.name, 工号: emp.employeeId, 职级: emp.level, ...columns });
+      }
+      orgData.push({
+        ...columns,
+        部门级别: String(dept.level),
+        部门负责人工号: dept.leaderId || '',
+        部门负责人: dept.leaderName || '',
+      });
+      collect(dept.children);
+    }
   };
-  
-  const allEmployees = collectAllEmployees(departments);
-  
-  // 过滤掉虚拟员工（兼岗），不影响人数统计
-  const realEmployees = allEmployees.filter(emp => !emp.isVirtual);
-  
-  const pathByDeptId = currentTreeDeptPaths(departments);
-  const data = realEmployees.map(emp => {
-    const home = findEmployeeDept(departments, emp.id);
-    const path = home ? (pathByDeptId.get(home.id) ?? []) : [];
-    return {
-      '姓名': emp.name,
-      '工号': emp.employeeId,
-      '职级': emp.level,
-      ...pathToDeptColumns(path),
-    };
-  });
-  
+  collect(departments);
+
   const worksheet = XLSX.utils.json_to_sheet(data);
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, worksheet, '员工信息');
-  
-  // 添加组织架构表
-  const orgData: Record<string, string>[] = [];
-  const collectDepts = (depts: Department[], prefix: string = '') => {
-    depts.forEach(dept => {
-      const prefixParts = prefix.split('/').filter(Boolean);
-      orgData.push({
-        '一级部门': dept.level === 1 ? dept.name : prefixParts[0] || '',
-        '二级部门': dept.level === 2 ? dept.name : prefixParts[1] || '',
-        '三级部门': dept.level === 3 ? dept.name : prefixParts[2] || '',
-        '四级部门': dept.level === 4 ? dept.name : prefixParts[3] || '',
-        '五级部门': dept.level === 5 ? dept.name : prefixParts[4] || '',
-        '六级部门': dept.level === 6 ? dept.name : prefixParts[5] || '',
-        '部门级别': String(dept.level),
-        '部门负责人工号': dept.leaderId || '',
-        '部门负责人': dept.leaderName || '',
-      });
-      collectDepts(dept.children, prefix + '/' + dept.name);
-    });
-  };
-  collectDepts(departments);
-  
   if (orgData.length > 0) {
     const orgWorksheet = XLSX.utils.json_to_sheet(orgData);
     XLSX.utils.book_append_sheet(workbook, orgWorksheet, '组织架构');
@@ -1186,10 +1133,9 @@ export async function buildOrgExcelBytes(departments: Department[]): Promise<Uin
   return new Uint8Array(out as ArrayBuffer);
 }
 
-export async function exportToExcel(departments: Department[]): Promise<void> {
+export async function exportToExcel(departments: Department[]): Promise<boolean> {
   const bytes = await buildOrgExcelBytes(departments);
-  const { saveFile } = await import('./tauri');
-  await saveFile('组织架构数据.xlsx', bytes, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  return saveFile('组织架构数据.xlsx', bytes, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
 }
 
 const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
@@ -1204,9 +1150,9 @@ const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.s
 export async function buildSampleEmployeeTemplateBytes(): Promise<Uint8Array> {
   const XLSX = await loadXlsx();
   const data = [
-    { '姓名': '张三', '工号': 'E001', '职级': 'L3.2', '岗位': '前端工程师', '个人成本': '24000', '目标职级': 'L4.1', '直接上级工号': 'E002', '一级部门': '技术部', '二级部门': '研发部', '三级部门': '前端组', '四级部门': '', '五级部门': '', '六级部门': '' },
-    { '姓名': '李四', '工号': 'E002', '职级': 'L2.1', '岗位': '前端开发', '个人成本': '18000', '目标职级': '', '直接上级工号': 'E001', '一级部门': '技术部', '二级部门': '研发部', '三级部门': '前端组', '四级部门': '', '五级部门': '', '六级部门': '' },
-    { '姓名': '王五', '工号': 'E003', '职级': 'L4.2', '岗位': '研发经理', '个人成本': '36000', '目标职级': '', '直接上级工号': '', '一级部门': '技术部', '二级部门': '研发部', '三级部门': '', '四级部门': '', '五级部门': '', '六级部门': '' },
+    { '姓名': '张三', '工号': 'E001', '职级': 'L3.2', '岗位': '前端工程师', '个人成本（万元/月）': 2.4, '目标职级': 'L4.1', '直接上级工号': 'E003', '一级部门': '技术部', '二级部门': '研发部', '三级部门': '前端组', '四级部门': '', '五级部门': '', '六级部门': '' },
+    { '姓名': '李四', '工号': 'E002', '职级': 'L2.1', '岗位': '前端开发', '个人成本（万元/月）': 1.8, '目标职级': '', '直接上级工号': 'E001', '一级部门': '技术部', '二级部门': '研发部', '三级部门': '前端组', '四级部门': '', '五级部门': '', '六级部门': '' },
+    { '姓名': '王五', '工号': 'E003', '职级': 'L4.2', '岗位': '研发经理', '个人成本（万元/月）': 3.6, '目标职级': '', '直接上级工号': '', '一级部门': '技术部', '二级部门': '研发部', '三级部门': '', '四级部门': '', '五级部门': '', '六级部门': '' },
   ];
 
   const worksheet = XLSX.utils.json_to_sheet(data);
@@ -1219,7 +1165,6 @@ export async function buildSampleEmployeeTemplateBytes(): Promise<Uint8Array> {
 /** 构建「员工信息」示例模板文件（Tauri 原生另存为 / 浏览器下载） */
 export async function generateSampleEmployeeTemplate(): Promise<void> {
   const bytes = await buildSampleEmployeeTemplateBytes();
-  const { saveFile } = await import('./tauri');
   await saveFile('员工信息模板.xlsx', bytes, XLSX_MIME);
 }
 
@@ -1243,7 +1188,6 @@ export async function buildSampleOrgTemplateBytes(): Promise<Uint8Array> {
 /** 构建「组织架构」示例模板文件（Tauri 原生另存为 / 浏览器下载） */
 export async function generateSampleOrgTemplate(): Promise<void> {
   const bytes = await buildSampleOrgTemplateBytes();
-  const { saveFile } = await import('./tauri');
   await saveFile('组织架构模板.xlsx', bytes, XLSX_MIME);
 }
 

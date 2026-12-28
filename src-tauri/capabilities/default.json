@@ -1,12 +1,13 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "默认权限：核心 + 文件对话框 + 文件读写（仅限用户主动选择的路径）",
+  "description": "默认权限：核心 + 报告打印 + 文件对话框 + 文件读写（仅限用户主动选择的路径）",
   "windows": [
     "main"
   ],
   "permissions": [
     "core:default",
+    "core:webview:allow-print",
     "dialog:default",
     "dialog:allow-open",
     "dialog:allow-save",

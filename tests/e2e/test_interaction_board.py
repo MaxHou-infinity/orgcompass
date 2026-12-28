@@ -279,7 +279,7 @@ def run() -> int:
                 rep.check("提示位区分「岗位已删除」与「未套岗」", "岗位已删除" in txt or "未套岗" in txt)
                 rep.check("提示位给出处置建议", "新建岗位" in txt and "套岗" in txt)
             # 它是**常驻**的：切走再回来仍在
-            app.page.click('button:has-text("返回画布")')
+            app.page.get_by_role("button", name="返回画布", exact=True).click()
             app.page.wait_for_timeout(600)
             app.page.click('button:has-text("岗位与编制")')
             app.page.wait_for_timeout(700)
@@ -292,22 +292,42 @@ def run() -> int:
             app.page.click('button:has-text("按岗位")')
             app.page.wait_for_timeout(500)
             rep.check("切到「按岗位」视图", app.page.locator("[data-position-name-row]").count() > 0)
-            # 真实数据里「生产工艺工程师」「生产制造操作员」各跨 2 个部门
+            # 从当前场景的有效岗位独立计算同名岗位的部门覆盖，避免固定样本数量。
+            project = app.project()
+            current = next(s for s in project["scenarios"] if s["id"] == project["currentScenarioId"])
+            departments_by_name: dict[str, set[str]] = {}
+            live_ids: dict[str, set[str]] = {}
+
+            def collect(departments: list[dict]) -> None:
+                for dept in departments:
+                    for pos in dept.get("positions") or []:
+                        if pos.get("status") != "archived":
+                            departments_by_name.setdefault(pos["name"], set()).add(dept["id"])
+                            live_ids.setdefault(pos["name"], set()).add(pos["id"])
+                    collect(dept.get("children") or [])
+
+            collect(current["departments"])
             merged = app.page.locator('[data-position-name-row]:has-text("分布在")')
-            rep.check("同名跨部门岗位被标注分布", merged.count() > 0, f"合并行 {merged.count()} 个")
+            expected = {k for k, departments in departments_by_name.items() if len(departments) > 1}
+            shown = set(merged.evaluate_all("(rows) => rows.map(r => r.dataset.positionNameRow)"))
+            rep.check("同名跨部门岗位被标注分布", bool(expected) and shown == expected, f"合并行 {len(shown)} 个")
             if merged.count():
+                name = merged.first.get_attribute("data-position-name-row")
                 label = merged.first.inner_text()
-                rep.check("标注写出部门数", "分布在 2 个部门" in label, label.replace("\n", " ")[:60])
+                rep.check("标注写出部门数", f"分布在 {len(departments_by_name[name])} 个部门" in label,
+                          label.replace("\n", " ")[:60])
                 merged.first.locator("button").first.click()
-                app.page.wait_for_timeout(400)
-                rep.check("展开后出现各部门明细行", app.page.locator("[data-subrow]").count() >= 2)
+                subrows = app.page.locator("[data-subrow]")
+                subrows.first.wait_for()
+                ids = set(subrows.evaluate_all("(rows) => rows.map(r => r.dataset.subrow)"))
+                rep.check("展开后出现各部门明细行", ids == live_ids[name])
             app.page.click('button:has-text("按部门")')
             app.page.wait_for_timeout(400)
 
         rep.case("⑦ 按岗位聚合视图", case_view_toggle)
 
         def case_back() -> None:
-            app.page.click('button:has-text("返回画布")')
+            app.page.get_by_role("button", name="返回画布", exact=True).click()
             app.page.wait_for_timeout(700)
             rep.check("返回后画布恢复", app.page.locator(".workspace-canvas [data-dept-id]").count() > 0)
             rep.check("子界面已卸载", app.page.locator(PAGE).count() == 0)

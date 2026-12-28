@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ProjectFile,
-  LevelConfig,
   Employee,
   Department,
-  ScenarioCanvas,
   Assessment,
   CompetencyModel,
   PositionAssignment,
@@ -18,6 +16,7 @@ import {
   serializeProject,
   parseProject,
   loadProject,
+  PROJECT_STORAGE_KEY,
   persistProject,
   projectLoadIssue,
   getCurrentScenario,
@@ -27,7 +26,7 @@ import {
 } from './project';
 import { reconcilePlacementChange, seedLegacyAssignments } from './placement';
 import { flattenPositions } from './positions';
-import { useLevelConfigs, updateLevelConfigs } from './levels';
+import { getLevelConfigs, useLevelConfigs, updateLevelConfigs } from './levels';
 import { useHistoryState, HistorySnapshot } from './history';
 
 export type SaveState = 'saved' | 'saving' | 'unsaved' | 'failed';
@@ -48,8 +47,11 @@ function formatTime(iso: string | null): string | null {
  * 收敛到一处，供 App 消费。纯逻辑（analytics/project/history）在单测中覆盖，本 Hook 为整合胶水。
  */
 export function useOrgWorkspace() {
+  const [cursor] = useState(() => ({ raw: null as string | null, conflict: false }));
+  const [storageConflict, setStorageConflict] = useState(false);
+  const [workspaceRevision, setWorkspaceRevision] = useState(0);
   const [project, setProjectState] = useState<ProjectFile>(() => {
-    const loaded = loadProject() ?? createProject('组织架构项目');
+    const loaded = loadProject(cursor) ?? createProject('组织架构项目');
     /*
      * v2.3.2：职级配置以**工作区文件**为准。
      * localStorage 里的职级键只是运行时缓存；刚导入过别人的 .orgproj、或手改过文件时，
@@ -61,21 +63,7 @@ export function useOrgWorkspace() {
   });
   const [loadIssue] = useState(projectLoadIssue);
   const projectRef = useRef(project);
-  useEffect(() => {
-    projectRef.current = project;
-  }, [project]);
-
   const levelConfigs = useLevelConfigs();
-  const levelConfigsRef = useRef(levelConfigs);
-  /**
-   * v2.3.2：取某个项目的工作区级职级配置；旧项目缺省时退回运行时 store。
-   * 切场景/删场景/导入都走它 —— 这样「颜色/标签/成本」不再随演练方案切换而变。
-   */
-  const workspaceLevelConfigsOf = (p: ProjectFile): LevelConfig[] => p.levelConfigs ?? levelConfigsRef.current;
-  useEffect(() => {
-    levelConfigsRef.current = levelConfigs;
-  }, [levelConfigs]);
-
   const initialScenario = getCurrentScenario(project);
 
   const history = useHistoryState<HistorySnapshot>(
@@ -103,19 +91,6 @@ export function useOrgWorkspace() {
   );
   const { state: live, getSnapshot, set: setSnapshot, replace: replaceSnapshot, undo, redo, canUndo, canRedo } = history;
   const { departments, allEmployeesFlat, assessments, competencyModel, positionAssignments } = live;
-  const departmentsRef = useRef(departments);
-  const employeesRef = useRef(allEmployeesFlat);
-  const assessmentsRef = useRef(assessments);
-  const competencyModelRef = useRef(competencyModel);
-  const positionAssignmentsRef = useRef(positionAssignments);
-  useEffect(() => {
-    departmentsRef.current = departments;
-    employeesRef.current = allEmployeesFlat;
-    assessmentsRef.current = assessments;
-    competencyModelRef.current = competencyModel;
-    positionAssignmentsRef.current = positionAssignments;
-  }, [departments, allEmployeesFlat, assessments, competencyModel, positionAssignments]);
-
   const [zoom, setZoomState] = useState<number>(initialScenario.canvas.zoom ?? 100);
   const zoomRef = useRef(zoom);
   useEffect(() => {
@@ -128,76 +103,83 @@ export function useOrgWorkspace() {
   );
 
   const dirtyTimer = useRef<number | null>(null);
-  const firstRun = useRef(true);
+  // 记住已经持久化的状态引用，避免挂载、切换、恢复后定时器再次改写项目。
+  const saved = useRef({ live, zoom, levelConfigs });
+  const cancelPending = useCallback(() => {
+    if (dirtyTimer.current !== null) window.clearTimeout(dirtyTimer.current);
+    dirtyTimer.current = null;
+  }, []);
 
-  /** 把实时快照写回当前场景并持久化（不重置 saveState 计时）。 */
-  const patchCurrentScenario = useCallback((): void => {
-    const now = new Date().toISOString();
-    const current = getSnapshot();
-    departmentsRef.current = current.departments;
-    employeesRef.current = current.allEmployeesFlat;
-    assessmentsRef.current = current.assessments;
-    competencyModelRef.current = current.competencyModel;
-    positionAssignmentsRef.current = current.positionAssignments;
+  const markConflict = useCallback(() => {
+    cursor.conflict = true;
+    cancelPending();
+    setStorageConflict(true);
+    setSaveState('failed');
+  }, [cancelPending, cursor]);
+
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if ((event.key === PROJECT_STORAGE_KEY || event.key === null)
+          && localStorage.getItem(PROJECT_STORAGE_KEY) !== cursor.raw) markConflict();
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [cursor, markConflict]);
+
+  // 同一事件内也读取历史栈的最新值。备份可以在冲突、配额不足时独立导出本页内容。
+  const currentProject = useCallback((snapshot = getSnapshot()): ProjectFile => {
     const cur = projectRef.current;
-    const next: ProjectFile = {
+    const levels = getLevelConfigs();
+    const now = new Date().toISOString();
+    return {
       ...cur,
-      // v2.3.2：职级配置的真值在工作区级（场景里那份只是给旧版本读的兼容镜像）
-      levelConfigs: levelConfigsRef.current,
-      scenarios: cur.scenarios.map((s) =>
-        s.id === cur.currentScenarioId
-          ? {
-              ...s,
-              departments: departmentsRef.current,
-              // v2.3 M4 修复：回写岗位扁平镜像，避免 Scenario.positions 长期为空/过期
-              // （此前只保存 departments，导致依赖该镜像的消费者读到空岗位）
-              positions: flattenPositions(departmentsRef.current),
-              allEmployeesFlat: employeesRef.current,
-              assessments: assessmentsRef.current,
-              competencyModel: competencyModelRef.current,
-              positionAssignments: positionAssignmentsRef.current,
-              levelConfigs: levelConfigsRef.current,
-              canvas: { ...s.canvas, zoom: zoomRef.current },
-              updatedAt: now,
-            }
-          : s,
-      ),
+      levelConfigs: levels,
+      scenarios: cur.scenarios.map((scene) => scene.id === cur.currentScenarioId ? {
+        ...scene, ...snapshot,
+        positions: flattenPositions(snapshot.departments),
+        levelConfigs: levels,
+        canvas: { ...scene.canvas, zoom: zoomRef.current },
+        updatedAt: now,
+      } : scene.levelConfigs === levels ? scene : { ...scene, levelConfigs: levels }),
       meta: { ...cur.meta, updatedAt: now },
     };
-    projectRef.current = next;
-    setProjectState(next);
-    const ok = persistProject(next);
-    setSaveState(ok ? 'saved' : 'failed');
-    setLastSavedAt(formatTime(now));
   }, [getSnapshot]);
 
-  /** 强制保存当前场景（清空计时器 + 立即落盘）。 */
-  const flushCurrent = useCallback((): ProjectFile => {
-    if (dirtyTimer.current) {
-      clearTimeout(dirtyTimer.current);
-      dirtyTimer.current = null;
+  // 项目级操作先持久化再切换画布，失败时保留原项目和仍可导出的编辑。
+  const commit = useCallback((next: ProjectFile): boolean => {
+    if (loadIssue || !persistProject(next, cursor)) {
+      if (cursor.conflict) markConflict();
+      else setSaveState('failed');
+      return false;
     }
-    patchCurrentScenario();
-    return projectRef.current;
-  }, [patchCurrentScenario]);
+    cancelPending();
+    projectRef.current = next;
+    setProjectState(next);
+    saved.current = { live: getSnapshot(), zoom: zoomRef.current, levelConfigs: getLevelConfigs() };
+    setSaveState('saved');
+    setLastSavedAt(formatTime(new Date().toISOString()));
+    return true;
+  }, [cancelPending, cursor, getSnapshot, loadIssue, markConflict]);
 
-  // 自动保存：任何会改 departments/allEmployeesFlat/zoom/levelConfigs/胜任度三字段 的动作 → debounce 800ms 落盘
+  const flushCurrent = useCallback(() => {
+    cancelPending();
+    const next = currentProject();
+    return commit(next) ? next : null;
+  }, [cancelPending, currentProject, commit]);
+
   useEffect(() => {
-    if (firstRun.current) {
-      firstRun.current = false;
+    if (cursor.conflict || loadIssue) return;
+    if (live === saved.current.live && zoom === saved.current.zoom && levelConfigs === saved.current.levelConfigs) {
+      setSaveState((state) => state === 'unsaved' ? 'saved' : state);
       return;
     }
     setSaveState('unsaved');
-    if (dirtyTimer.current) clearTimeout(dirtyTimer.current);
     dirtyTimer.current = window.setTimeout(() => {
       setSaveState('saving');
-      patchCurrentScenario();
+      flushCurrent();
     }, 800);
-    return () => {
-      if (dirtyTimer.current) clearTimeout(dirtyTimer.current);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [departments, allEmployeesFlat, zoom, levelConfigs, assessments, competencyModel, positionAssignments]);
+    return cancelPending;
+  }, [live, zoom, levelConfigs, cancelPending, flushCurrent, cursor, loadIssue]);
 
   /**
    * v2.3.1（Q-09）：离开页面前把待写快照落盘。
@@ -209,9 +191,7 @@ export function useOrgWorkspace() {
   useEffect(() => {
     const flushPending = () => {
       if (dirtyTimer.current === null) return; // 无待写内容 → 不打扰
-      clearTimeout(dirtyTimer.current);
-      dirtyTimer.current = null;
-      patchCurrentScenario();
+      flushCurrent();
     };
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') flushPending();
@@ -222,7 +202,7 @@ export function useOrgWorkspace() {
       window.removeEventListener('pagehide', flushPending);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [patchCurrentScenario]);
+  }, [flushCurrent]);
 
   /** —— 快照更新器（历史感知） —— */
 
@@ -286,314 +266,152 @@ export function useOrgWorkspace() {
     [setSnapshot],
   );
 
-  /** 载入一个场景快照到实时态（重置历史）。v2.2.0：三字段与 live 快照一一对应。 */
-  const loadSnapshot = useCallback(
-    (snap: {
-      departments: Department[];
-      allEmployeesFlat: Employee[];
-      levelConfigs: LevelConfig[];
-      canvas: ScenarioCanvas;
-      assessments: Assessment[];
-      competencyModel: CompetencyModel;
-      positionAssignments: PositionAssignment[];
-    }) => {
-      departmentsRef.current = snap.departments;
-      employeesRef.current = snap.allEmployeesFlat;
-      assessmentsRef.current = snap.assessments;
-      competencyModelRef.current = snap.competencyModel;
-      positionAssignmentsRef.current = snap.positionAssignments;
-      zoomRef.current = snap.canvas.zoom ?? 100;
-      levelConfigsRef.current = snap.levelConfigs;
-      replaceSnapshot({
-        departments: snap.departments,
-        allEmployeesFlat: snap.allEmployeesFlat,
-        assessments: snap.assessments,
-        competencyModel: snap.competencyModel,
-        positionAssignments: snap.positionAssignments,
-      });
-      setZoomState(snap.canvas.zoom ?? 100);
-      updateLevelConfigs(snap.levelConfigs);
-    },
-    [replaceSnapshot],
-  );
-
-  /** —— 场景操作 —— */
-
   const currentScenario = getCurrentScenario(project);
 
-  const switchScenario = useCallback(
-    (sceneId: string) => {
-      const target = projectRef.current.scenarios.find((s) => s.id === sceneId);
-      if (!target || target.id === projectRef.current.currentScenarioId) return;
-      flushCurrent(); // 保存当前场景
-      const next: ProjectFile = { ...projectRef.current, currentScenarioId: sceneId };
-      projectRef.current = next;
-      setProjectState(next);
-      loadSnapshot({
-        departments: target.departments,
-        allEmployeesFlat: target.allEmployeesFlat,
-        // v2.3.2：切场景**不换职级配置**（旧实现在这里用目标场景的旧快照覆盖，
-        // 导致「我刚改的颜色一切场景就变回去」——Chromium 实测确认）
-        levelConfigs: workspaceLevelConfigsOf(next),
-        canvas: target.canvas,
-        assessments: target.assessments ?? [],
-        competencyModel: structuredClone(target.competencyModel ?? DEFAULT_COMPETENCY_MODEL),
-        positionAssignments: target.positionAssignments ?? [],
-      });
-    },
-    [flushCurrent, loadSnapshot],
-  );
+  const activate = useCallback((next: ProjectFile): boolean => {
+    if (!commit(next)) return false;
+    const scene = getCurrentScenario(next);
+    const levels = next.levelConfigs ?? getLevelConfigs();
+    const snapshot = {
+      departments: scene.departments, allEmployeesFlat: scene.allEmployeesFlat,
+      assessments: scene.assessments ?? [],
+      competencyModel: structuredClone(scene.competencyModel ?? DEFAULT_COMPETENCY_MODEL),
+      positionAssignments: scene.positionAssignments ?? [],
+    };
+    zoomRef.current = scene.canvas.zoom ?? 100;
+    saved.current = { live: snapshot, zoom: zoomRef.current, levelConfigs: levels };
+    replaceSnapshot(snapshot);
+    setZoomState(zoomRef.current);
+    if (levels !== getLevelConfigs()) updateLevelConfigs(levels);
+    // 重新导入同一个项目，场景 ID 不变，也必须清掉页面上未提交的草稿。
+    setWorkspaceRevision((revision) => revision + 1);
+    return true;
+  }, [commit, replaceSnapshot]);
 
-  const createNewScenario = useCallback(
-    (name: string) => {
-      flushCurrent();
-      const snap = {
-        departments: departmentsRef.current,
-        allEmployeesFlat: employeesRef.current,
-        levelConfigs: levelConfigsRef.current,
-        canvas: { zoom: zoomRef.current },
-        assessments: assessmentsRef.current,
-        competencyModel: competencyModelRef.current,
-        positionAssignments: positionAssignmentsRef.current,
-      };
-      const created = createScenario(name, snap);
-      const next: ProjectFile = {
-        ...projectRef.current,
-        currentScenarioId: created.id,
-        scenarios: [...projectRef.current.scenarios, created],
-        meta: { ...projectRef.current.meta, updatedAt: new Date().toISOString() },
-      };
-      projectRef.current = next;
-      setProjectState(next);
-      persistProject(next);
-      loadSnapshot({ ...created, assessments: created.assessments ?? [],
-        competencyModel: created.competencyModel!, positionAssignments: created.positionAssignments ?? [] });
-    },
-    [flushCurrent, loadSnapshot],
-  );
+  const switchScenario = useCallback((sceneId: string) => {
+    const cur = currentProject();
+    if (cur.currentScenarioId === sceneId || !cur.scenarios.some((s) => s.id === sceneId)) return;
+    activate({ ...cur, currentScenarioId: sceneId });
+  }, [activate, currentProject]);
 
-  const duplicateScenario = useCallback(
-    (sceneId: string, switchToCopy = false) => {
-      flushCurrent();
-      const target = projectRef.current.scenarios.find((scene) => scene.id === sceneId);
-      if (!target) return;
-      const copied = cloneScenario(target);
-      const next: ProjectFile = { ...projectRef.current,
-        currentScenarioId: switchToCopy ? copied.id : projectRef.current.currentScenarioId,
-        scenarios: [...projectRef.current.scenarios, copied],
-        meta: { ...projectRef.current.meta, updatedAt: new Date().toISOString() } };
-      if (!persistProject(next)) { setSaveState('failed'); return; }
-      projectRef.current = next; setProjectState(next);
-      if (switchToCopy) loadSnapshot({ ...copied, levelConfigs: workspaceLevelConfigsOf(next), assessments: copied.assessments ?? [],
-        competencyModel: structuredClone(copied.competencyModel ?? DEFAULT_COMPETENCY_MODEL), positionAssignments: copied.positionAssignments ?? [] });
-      return copied.id;
-    }, [flushCurrent, loadSnapshot],
-  );
+  const createNewScenario = useCallback((name: string) => {
+    const cur = currentProject();
+    const created = createScenario(name, structuredClone(getCurrentScenario(cur)));
+    return activate({ ...cur, currentScenarioId: created.id, scenarios: [...cur.scenarios, created] });
+  }, [activate, currentProject]);
 
-  const renameScenario = useCallback(
-    (sceneId: string, name: string) => {
-      const trimmed = name.trim();
-      if (!trimmed) return;
-      const next: ProjectFile = {
-        ...projectRef.current,
-        scenarios: projectRef.current.scenarios.map((s) =>
-          s.id === sceneId ? { ...s, name: trimmed, updatedAt: new Date().toISOString() } : s,
-        ),
-      };
-      projectRef.current = next;
-      setProjectState(next);
-      persistProject(next);
-    },
-    [],
-  );
+  const duplicateScenario = useCallback((sceneId: string, switchToCopy = false) => {
+    const cur = currentProject();
+    const target = cur.scenarios.find((scene) => scene.id === sceneId);
+    if (!target) return;
+    const copied = cloneScenario(target);
+    const next = { ...cur, scenarios: [...cur.scenarios, copied] };
+    const ok = switchToCopy ? activate({ ...next, currentScenarioId: copied.id }) : commit(next);
+    if (ok) return copied.id;
+  }, [activate, commit, currentProject]);
 
-  const deleteScenario = useCallback(
-    (sceneId: string): boolean => {
-      const cur = projectRef.current;
-      if (cur.scenarios.length <= 1) return false; // 禁止删除最后一个
-      const removingCurrent = cur.currentScenarioId === sceneId;
-      const remaining = cur.scenarios.filter((s) => s.id !== sceneId);
-      if (remaining.length === cur.scenarios.length) return false;
-      const next: ProjectFile = {
-        ...cur,
-        scenarios: remaining,
-        currentScenarioId: removingCurrent ? remaining[0].id : cur.currentScenarioId,
-      };
-      projectRef.current = next;
-      setProjectState(next);
-      persistProject(next);
-      if (removingCurrent) {
-        loadSnapshot({
-          departments: remaining[0].departments,
-          allEmployeesFlat: remaining[0].allEmployeesFlat,
-          levelConfigs: workspaceLevelConfigsOf(next),
-          canvas: remaining[0].canvas,
-          assessments: remaining[0].assessments ?? [],
-          competencyModel: structuredClone(remaining[0].competencyModel ?? DEFAULT_COMPETENCY_MODEL),
-          positionAssignments: remaining[0].positionAssignments ?? [],
-        });
-      }
-      return true;
-    },
-    [loadSnapshot],
-  );
+  const renameScenario = useCallback((sceneId: string, name: string) => {
+    if (!name.trim()) return;
+    const cur = currentProject();
+    commit({ ...cur, scenarios: cur.scenarios.map((s) => s.id === sceneId
+      ? { ...s, name: name.trim(), updatedAt: cur.meta.updatedAt } : s) });
+  }, [commit, currentProject]);
 
-  const renameProject = useCallback(
-    (name: string) => {
-      const trimmed = name.trim();
-      if (!trimmed) return;
-      const next: ProjectFile = { ...projectRef.current, name: trimmed };
-      projectRef.current = next;
-      setProjectState(next);
-      persistProject(next);
-    },
-    [],
-  );
+  const deleteScenario = useCallback((sceneId: string): boolean => {
+    const cur = currentProject();
+    const remaining = cur.scenarios.filter((s) => s.id !== sceneId);
+    if (!remaining.length || remaining.length === cur.scenarios.length) return false;
+    const next = { ...cur, scenarios: remaining };
+    return cur.currentScenarioId === sceneId
+      ? activate({ ...next, currentScenarioId: remaining[0].id }) : commit(next);
+  }, [activate, commit, currentProject]);
+
+  const renameProject = useCallback((name: string) => {
+    if (name.trim()) commit({ ...currentProject(), name: name.trim() });
+  }, [commit, currentProject]);
 
   /** 全量导入只在空场景填充；已有事实时生成独立场景，保留原场景全部关联。 */
   const importWorkspace = useCallback((name: string, tree: Department[], employees: Employee[]): boolean => {
-    flushCurrent();
-    const cur = projectRef.current;
+    const cur = currentProject();
     const old = getCurrentScenario(cur);
     const occupied = old.departments.length > 0 || old.allEmployeesFlat.length > 0
       || (old.assessments?.length ?? 0) > 0 || (old.positionAssignments?.length ?? 0) > 0;
     const now = new Date().toISOString();
     const created = createScenario(name, {
       departments: structuredClone(tree), allEmployeesFlat: structuredClone(employees),
-      levelConfigs: structuredClone(levelConfigsRef.current), canvas: { zoom: 100 },
-      competencyModel: structuredClone(competencyModelRef.current), assessments: [],
+      levelConfigs: structuredClone(getLevelConfigs()), canvas: { zoom: 100 },
+      competencyModel: structuredClone(getSnapshot().competencyModel), assessments: [],
       positionAssignments: seedLegacyAssignments(employees, tree, [], now),
     }, now);
     if (!occupied) created.id = old.id;
-    const next = { ...cur, levelConfigs: structuredClone(levelConfigsRef.current), currentScenarioId: created.id,
+    const next = { ...cur, levelConfigs: structuredClone(getLevelConfigs()), currentScenarioId: created.id,
       scenarios: occupied ? [...cur.scenarios, created] : cur.scenarios.map((s) => s.id === old.id ? created : s),
       meta: { ...cur.meta, updatedAt: now } };
-    if (!persistProject(next)) { setSaveState('failed'); return false; }
-    projectRef.current = next;
-    setProjectState(next);
-    loadSnapshot({ ...created, assessments: [], competencyModel: created.competencyModel!, positionAssignments: created.positionAssignments! });
+    return activate(next);
+  }, [activate, currentProject, getSnapshot]);
+
+  const exportProjectJson = useCallback(() => serializeProject(currentProject()), [currentProject]);
+
+  const protectCurrent = useCallback((reason: string): boolean => {
+    const modified = saved.current.live !== getSnapshot() || saved.current.zoom !== zoomRef.current
+      || saved.current.levelConfigs !== getLevelConfigs();
+    if (cursor.conflict || loadIssue) return false;
+    // storage 事件可能还在路上。旧页不能替另一窗口创建或轮换历史快照。
+    if (localStorage.getItem(PROJECT_STORAGE_KEY) !== cursor.raw) {
+      markConflict();
+      return false;
+    }
+    if (modified && !commit(currentProject())) return false;
+    if (cursor.raw === null) return true; // 从未保存过的空白工作区
+    if (!snapshotCurrentProject(reason)) {
+      setSaveState('failed');
+      return false;
+    }
     return true;
-  }, [flushCurrent, loadSnapshot]);
+  }, [commit, currentProject, cursor, getSnapshot, loadIssue, markConflict]);
 
-  /** —— 文件导入 / 导出 —— */
+  const importProjectJson = useCallback((json: string): boolean => {
+    const parsed = parseProject(json);
+    return !!parsed && protectCurrent('导入 .orgproj') && activate(parsed);
+  }, [activate, protectCurrent]);
 
-  /** 导出 .orgproj JSON 字符串 */
-  const exportProjectJson = useCallback((): string => {
-    flushCurrent();
-    return serializeProject(projectRef.current);
-  }, [flushCurrent]);
+  const restoreProjectBackup = useCallback((key: string): boolean => {
+    const parsed = readProjectBackup(key);
+    return !!parsed && protectCurrent('恢复历史快照') && activate(parsed);
+  }, [activate, protectCurrent]);
 
-  /** 导入 .orgproj JSON 字符串。成功返回 true，并把导入前的工作区快照留档（v2.3.1 F-12）。 */
-  const importProjectJson = useCallback(
-    (json: string): boolean => {
-      const parsed = parseProject(json);
-      if (!parsed) return false;
-      // 解析成功后才快照：避免「文件本身不可用」也写一份无意义快照。
-      const snapshotted = snapshotCurrentProject('导入 .orgproj');
-      if (!persistProject(parsed)) return false;
-      if (!snapshotted) console.warn('导入前未能写入快照（可能无现存数据或存储不可用）');
-      projectRef.current = parsed;
-      setProjectState(parsed);
-      const first = getCurrentScenario(parsed);
-      loadSnapshot({
-        departments: first.departments,
-        allEmployeesFlat: first.allEmployeesFlat,
-        // v2.3.2：导入的项目用它的工作区级职级配置（parseProject 已保证该字段存在）
-        levelConfigs: workspaceLevelConfigsOf(parsed),
-        canvas: first.canvas,
-        assessments: first.assessments ?? [],
-        competencyModel: structuredClone(first.competencyModel ?? DEFAULT_COMPETENCY_MODEL),
-        positionAssignments: first.positionAssignments ?? [],
-      });
-      return true;
-    },
-    [loadSnapshot],
-  );
+  // 模板与合并后的部门树在同一次写入中生效。失败时也不向历史栈压入半次变更。
+  const setOrgTemplates = useCallback((templates: OrgTemplate[], tree?: Department[]): boolean => {
+    const prev = getSnapshot();
+    const snapshot = tree ? reconcilePlacementChange(prev, { ...prev, departments: tree }, new Date().toISOString()) : prev;
+    if (!commit({ ...currentProject(snapshot), orgTemplates: templates.length ? templates : undefined })) return false;
+    if (snapshot !== prev) {
+      saved.current.live = snapshot;
+      setSnapshot(snapshot);
+    }
+    return true;
+  }, [commit, currentProject, getSnapshot, setSnapshot]);
 
-  /** 恢复某一份历史快照（恢复前同样先给当前状态留一份快照）。 */
-  const restoreProjectBackup = useCallback(
-    (key: string): boolean => {
-      const parsed = readProjectBackup(key);
-      if (!parsed) return false;
-      snapshotCurrentProject('恢复历史快照');
-      if (!persistProject(parsed)) return false;
-      projectRef.current = parsed;
-      setProjectState(parsed);
-      const first = getCurrentScenario(parsed);
-      loadSnapshot({
-        departments: first.departments,
-        allEmployeesFlat: first.allEmployeesFlat,
-        // v2.3.2：导入的项目用它的工作区级职级配置（parseProject 已保证该字段存在）
-        levelConfigs: workspaceLevelConfigsOf(parsed),
-        canvas: first.canvas,
-        assessments: first.assessments ?? [],
-        competencyModel: structuredClone(first.competencyModel ?? DEFAULT_COMPETENCY_MODEL),
-        positionAssignments: first.positionAssignments ?? [],
-      });
-      return true;
-    },
-    [loadSnapshot],
-  );
+  const updateBusinessContext = useCallback((businessContext: NonNullable<ProjectFile['businessContext']>) =>
+    commit({ ...currentProject(), businessContext }), [commit, currentProject]);
 
-  /**
-   * v2.3.2：设置工作区级「组织架构模板」（补充层数据源）并立即持久化。
-   *
-   * 为什么必须持久化：旧实现把 orgTemplates 只放在 App 的 React state 里（`App.tsx:200`），
-   * 关闭应用再打开就归零 —— 用户会看到「负责人全没了」，而且下次重传员工表时模板已不存在，
-   * 补充层的空部门与负责人**永久静默丢失**。它是数据来源配置，不属于某个场景快照。
-   */
-  const setOrgTemplates = useCallback((templates: OrgTemplate[]): boolean => {
-    const now = new Date().toISOString();
-    const next: ProjectFile = {
-      ...projectRef.current,
-      orgTemplates: templates.length > 0 ? templates : undefined,
-      meta: { ...projectRef.current.meta, updatedAt: now },
-    };
-    projectRef.current = next;
-    setProjectState(next);
-    const ok = persistProject(next);
-    setSaveState(ok ? 'saved' : 'failed');
-    setLastSavedAt(formatTime(now));
-    return ok;
-  }, []);
+  const updateHealthThresholds = useCallback((healthThresholds: NonNullable<ProjectFile['healthThresholds']>) =>
+    commit({ ...currentProject(), healthThresholds }), [commit, currentProject]);
 
-  const updateBusinessContext = useCallback((businessContext: NonNullable<ProjectFile['businessContext']>) => {
-    const next = { ...projectRef.current, businessContext, meta: { ...projectRef.current.meta, updatedAt: new Date().toISOString() } };
-    projectRef.current = next; setProjectState(next);
-    const ok = persistProject(next); setSaveState(ok ? 'saved' : 'failed'); return ok;
-  }, []);
-
-  /** 项目级阈值立即持久化，不依附某个方案。 */
-  const updateHealthThresholds = useCallback((healthThresholds: NonNullable<ProjectFile['healthThresholds']>) => {
-    const next = { ...projectRef.current, healthThresholds,
-      meta: { ...projectRef.current.meta, updatedAt: new Date().toISOString() } };
-    projectRef.current = next;
-    setProjectState(next);
-    const ok = persistProject(next);
-    setSaveState(ok ? 'saved' : 'failed');
-    return ok;
-  }, []);
-
-  /** 清空当前工作区（重置，保留职级配置偏好）。v2.2.0：三字段重置为 空评估 / 默认模型 / 空时态表。
-   *  v2.3.1（F-12）：清空前留一份可恢复快照。
-   *  v2.3.2：补充层数据源（组织架构模板）一并清空，避免「清空后又冒出一批空部门/负责人」。 */
-  const resetWorkspace = useCallback(() => {
-    flushCurrent();
-    snapshotCurrentProject('清空工作区');
-    replaceSnapshot({
-      departments: [],
-      allEmployeesFlat: [],
-      assessments: [],
-      competencyModel: structuredClone(DEFAULT_COMPETENCY_MODEL),
-      positionAssignments: [],
-    });
-    setOrgTemplates([]);
-    setZoomState(100);
-  }, [flushCurrent, replaceSnapshot, setOrgTemplates]);
+  const resetWorkspace = useCallback((): boolean => {
+    if (!protectCurrent('清空当前场景')) return false;
+    const cur = currentProject();
+    return activate({ ...cur, scenarios: cur.scenarios.map((scene) => scene.id === cur.currentScenarioId
+      ? { ...scene, departments: [], positions: [], allEmployeesFlat: [], assessments: [],
+          competencyModel: structuredClone(DEFAULT_COMPETENCY_MODEL), positionAssignments: [], canvas: { zoom: 100 } }
+      : scene) });
+  }, [activate, currentProject, protectCurrent]);
 
   return {
     project,
     loadIssue,
+    workspaceRevision,
+    storageConflict,
     importWorkspace,
     currentScenario,
     currentScenarioId: project.currentScenarioId,

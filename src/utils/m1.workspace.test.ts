@@ -51,8 +51,12 @@ describe('M1 工作区事务与迁移保护', () => {
   });
 
   it('T09 修复：保存时回写岗位扁平镜像，Scenario.positions 不再长期为空', () => {
-    const { result } = setup();
-    // 模拟真实项目：只有 departments[].positions，Scenario.positions 缺省/为空
+    // 新导入已经生成岗位镜像，直接构造缺省镜像的旧版项目。
+    const legacy = createProject('旧项目');
+    Object.assign(legacy.scenarios[0], { departments, allEmployeesFlat: [employee] });
+    delete legacy.scenarios[0].positions;
+    expect(persistProject(legacy)).toBe(true);
+    const { result } = renderHook(() => useOrgWorkspace());
     expect(result.current.project.scenarios[0].positions ?? []).toEqual([]);
     act(() => { result.current.setBoth((s) => assignPrimary(s, 'e', 'pa')); });
     act(() => vi.advanceTimersByTime(800));

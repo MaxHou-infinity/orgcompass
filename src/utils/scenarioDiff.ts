@@ -1,7 +1,7 @@
 import type { BusinessContext } from './businessContext';
-import { Department, Employee, LevelConfig, Scenario } from '../types';
+import { Department, Employee, Scenario } from '../types';
 import {
-  computeL1,
+  workforceTotals,
   headcountCoverage,
   computeHealthReport,
   computeL3,
@@ -11,7 +11,7 @@ import {
   L2Metric,
   L3DeptRow,
 } from './analytics';
-import { fullCode } from './level';
+import { deriveManagementLoads } from './management';
 
 /**
  * 场景差异计算（纯函数，可单测）—— v2.0.9 唯一新特性的计算层。
@@ -97,7 +97,7 @@ export interface DeptDiff {
 export interface PersonnelChange {
   employeeId: string;
   name: string;
-  /** moved-dept：换了部门；moved-reporting：部门不变但汇报线（部门负责人）变化 */
+  /** moved-dept：换了部门；moved-reporting：部门不变但有效上级变化 */
   type: 'moved-dept' | 'moved-reporting' | 'added' | 'removed';
   fromDeptName?: string;
   toDeptName?: string;
@@ -113,10 +113,12 @@ export interface ScenarioTotals {
   totalHeadcount: number | null;
   /** 实际人数（树内非虚拟员工，按 id 去重） */
   totalEmployees: number;
-  /** 总缺口 = 编制合计 − 实际人数；完全未配置 → null */
+  /** 总缺口 = 编制合计 − 编制覆盖人数；完全未配置 → null */
   totalGap: number | null;
-  /** 总月成本（树内非虚拟员工成本合计，按 id 去重） */
-  totalCost: number;
+  /** 任一真人缺少成本依据，完整月成本不可用，只能展示已知小计。 */
+  totalCost: number | null;
+  knownCost: number;
+  unknownEmployees: number;
   /**
    * 总缺口成本（仅 L1 层汇总）。
    * 全部可估（含真实 0）时为确定数值；存在未估项时为 null，不得把未知收成 0。
@@ -160,18 +162,31 @@ function round1(n: number): number {
   return Math.round(n * 10) / 10;
 }
 
-/** 员工身份 key：优先工号（跨导入稳定），缺失时退回记录 id。 */
-function empKey(e: Employee): string {
-  return e.employeeId ? `eid:${e.employeeId}` : `rid:${e.id}`;
+/** 工号只用于唯一真人。兼岗与工号冲突的记录按各自稳定 ID 比较，不能让先出现的记录覆盖其他人。 */
+function employeeIdentity(baseline: Scenario, target: Scenario) {
+  const ambiguous = new Set<string>();
+  for (const scenario of [baseline, target]) {
+    const seen = new Map<string, string>();
+    const inspect = (e: Employee) => {
+      if (!e.employeeId || e.isVirtual) return;
+      if (seen.has(e.employeeId) && seen.get(e.employeeId) !== e.id) ambiguous.add(e.employeeId);
+      seen.set(e.employeeId, e.id);
+    };
+    for (const d of flattenDepartments(scenario.departments)) d.employees.forEach(inspect);
+    scenario.allEmployeesFlat.forEach(inspect);
+  }
+  return {
+    ambiguous,
+    key: (e: Employee) => e.isVirtual ? `virtual:${e.id}`
+      : e.employeeId && !ambiguous.has(e.employeeId) ? `eid:${e.employeeId}` : `rid:${e.id}`,
+  };
 }
+
+type EmployeeIdentity = ReturnType<typeof employeeIdentity>;
 
 /** 部门负责人身份 key（用于「是否换负责人」比较）。 */
 function deptLeaderKey(d: Department): string {
   return `${d.leaderId ?? ''}||${d.leaderName ?? ''}`;
-}
-
-function placementLeaderKey(p: { leaderId?: string; leaderName?: string } | undefined): string {
-  return p && (p.leaderId || p.leaderName) ? `${p.leaderId ?? ''}||${p.leaderName ?? ''}` : '';
 }
 
 /** 数值 Δ：任一方 null → null（不可比），不把缺失当 0。 */
@@ -185,13 +200,6 @@ function neg(n: number): number {
   return n === 0 ? 0 : -n;
 }
 
-/** 员工月成本：优先个人 cost，缺省按职级成本映射（与 analytics 口径一致）。 */
-function employeeMonthlyCost(emp: Employee, configs: LevelConfig[]): number {
-  if (typeof emp.cost === 'number' && Number.isFinite(emp.cost)) return emp.cost;
-  const match = configs.find((c) => fullCode(c) === emp.level);
-  return match && typeof match.cost === 'number' && Number.isFinite(match.cost) ? match.cost : 0;
-}
-
 /** 取场景四项指标（computeL2 的 v2.0.9 口径值）。特例：组织树为空时层级深度视为不可算（引擎回 0 会误读为「0 层」）。 */
 function metricValuesFor(s: Scenario, thresholds?: HealthThresholds, businessContext?: BusinessContext): L2Metric[] {
   const hasDepts = flattenDepartments(s.departments).length > 0;
@@ -200,43 +208,61 @@ function metricValuesFor(s: Scenario, thresholds?: HealthThresholds, businessCon
   return metrics;
 }
 
-/** 员工放置信息：在哪个部门节点、该节点负责人（= 汇报对象）。 */
+/** 员工放置信息：在哪个部门节点、个人有效上级（优先使用明确汇报关系）。 */
 interface PlacementInfo {
   deptId?: string;
   deptName?: string;
+  deptPath?: string;
+  leaderNumber?: string;
   leaderId?: string;
   leaderName?: string;
+  invalidReporting?: boolean;
 }
 
 /** 场景员工放置映射（树内员工优先；未入架构员工补入 flat 列表，无部门）。 */
-function employeePlacements(s: Scenario): Map<string, PlacementInfo> {
+function employeePlacements(s: Scenario, identity: EmployeeIdentity): Map<string, PlacementInfo> {
   const map = new Map<string, PlacementInfo>();
+  const { roles, loads, parentByKey, excluded } = deriveManagementLoads(s.departments);
+  const names = new Map(loads.map((manager) => [manager.key, manager.name]));
+  const invalid = new Set(excluded.map((row) => row.employeeKey));
+  const paths = new Map<string, string>();
   for (const d of flattenDepartments(s.departments)) {
+    const parent = d.parentId && paths.get(d.parentId);
+    const deptPath = parent ? `${parent} › ${d.name}` : d.name;
+    paths.set(d.id, deptPath);
     for (const e of d.employees) {
-      const k = empKey(e);
+      const k = identity.key(e);
       if (!map.has(k)) {
-        map.set(k, { deptId: d.id, deptName: d.name, leaderId: d.leaderId, leaderName: d.leaderName });
+        const person = roles.personKey(e);
+        const leaderId = e.isVirtual ? undefined : parentByKey.get(person);
+        const invalidReporting = !e.isVirtual && (invalid.has(person) || identity.ambiguous.has(person)
+          || (leaderId !== undefined && identity.ambiguous.has(leaderId)));
+        map.set(k, {
+          deptId: d.id, deptName: d.name, deptPath, leaderId, invalidReporting,
+          leaderNumber: leaderId ? roles.resolve(leaderId)?.employeeId : undefined,
+          leaderName: invalidReporting ? '待核对' : leaderId ? names.get(leaderId) : undefined,
+        });
       }
     }
   }
   for (const e of s.allEmployeesFlat) {
-    const k = empKey(e);
+    const k = identity.key(e);
     if (!map.has(k)) map.set(k, {});
   }
   return map;
 }
 
 /** 员工全集（树内 ∪ 未入架构，按身份 key 去重；含兼岗虚拟员工）。 */
-function employeeUniverse(s: Scenario): Map<string, Employee> {
+function employeeUniverse(s: Scenario, identity: EmployeeIdentity): Map<string, Employee> {
   const map = new Map<string, Employee>();
   for (const d of flattenDepartments(s.departments)) {
     for (const e of d.employees) {
-      const k = empKey(e);
+      const k = identity.key(e);
       if (!map.has(k)) map.set(k, e);
     }
   }
   for (const e of s.allEmployeesFlat) {
-    const k = empKey(e);
+    const k = identity.key(e);
     if (!map.has(k)) map.set(k, e);
   }
   return map;
@@ -263,12 +289,29 @@ export function computeMetricDiffs(baseline: L2Metric[], target: L2Metric[]): Me
       unit: t?.unit ?? b?.unit ?? '',
       baseline: bVal,
       target: tVal,
-      delta: comparable ? round1((tVal as number) - (bVal as number)) : null,
+      delta: !comparable ? null : (t?.unit ?? b?.unit) === '人/岗'
+        ? Number((tVal - bVal).toFixed(2)) : round1(tVal - bVal),
       baselineStatus: comparable && b ? b.status : null,
       targetStatus: comparable && t ? t.status : null,
       comparable,
     };
   });
+}
+
+/** 有数值可以比较数值，只有两侧都判读过才能评价灯号变化。 */
+export function summarizeRatingChanges(metrics: MetricDiff[]) {
+  const rank = { healthy: 0, warn: 1, danger: 2 };
+  let improved = 0;
+  let worsened = 0;
+  let flatCount = 0;
+  for (const { baselineStatus, targetStatus } of metrics) {
+    if (!baselineStatus || baselineStatus === 'nodata' || !targetStatus || targetStatus === 'nodata') continue;
+    const delta = rank[targetStatus] - rank[baselineStatus];
+    if (delta < 0) improved++;
+    else if (delta > 0) worsened++;
+    else flatCount++;
+  }
+  return { improved, worsened, flatCount, comparable: improved + worsened + flatCount };
 }
 
 /** —— —— L2：部门差异 —— —— */
@@ -279,14 +322,13 @@ function snapshotOf(row: L3DeptRow | undefined, dept: Department | undefined): D
     level: dept.level,
     leaderName: dept.leaderName,
     headcount: row.headcount,
-    actual: row.actual,
+    actual: row.subtreeEmployees,
     gap: row.gap,
     gapCost: row.gapCost,
   };
 }
 
-function classifyDeptChange(b: Department, t: Department, a: DeptDiffSnapshot, z: DeptDiffSnapshot): DeptDiff['changeType'] {
-  const parentChanged = (b.parentId ?? null) !== (t.parentId ?? null);
+function classifyDeptChange(b: Department, t: Department, a: DeptDiffSnapshot, z: DeptDiffSnapshot, parentChanged: boolean): DeptDiff['changeType'] {
   const levelChanged = b.level !== t.level;
   const leaderChanged = deptLeaderKey(b) !== deptLeaderKey(t);
   const configChanged =
@@ -322,6 +364,7 @@ function buildDeptDiff(
   tgt: Department | undefined,
   baseRows: Map<string, L3DeptRow>,
   tgtRows: Map<string, L3DeptRow>,
+  parentChanged: boolean,
 ): DeptDiff {
   const deptId = (base ?? tgt as Department).id;
   const name = (base ?? tgt as Department).name;
@@ -347,47 +390,71 @@ function buildDeptDiff(
       gapCost: baseSnap.gap === null || baseSnap.gapCost === null ? null : neg(baseSnap.gapCost),
     };
   } else {
-    changeType = classifyDeptChange(base as Department, tgt as Department, baseSnap as DeptDiffSnapshot, tgtSnap as DeptDiffSnapshot);
+    changeType = classifyDeptChange(base as Department, tgt as Department, baseSnap as DeptDiffSnapshot, tgtSnap as DeptDiffSnapshot, parentChanged);
     delta = deltaOfBoth(baseSnap as DeptDiffSnapshot, tgtSnap as DeptDiffSnapshot);
   }
   return { deptId, name, changeType, baseline: baseSnap, target: tgtSnap, delta };
 }
 
 /**
- * 部门差异表：按 deptId 匹配（场景复制保留 id）；id 不在基线侧时按「唯一同名」兜底匹配
- * （容忍重命名/重新导入导致的 id 漂移）；剩余双侧各自为 added/removed。
+ * 场景复制保留 ID，重新导入会生成新 ID。先为稳定 ID 留位，再沿已配对的父节点
+ * 比较同级同名且双方唯一的子节点。保留声明层级，父路径不明时不按末级名称猜测。
  */
-export function computeDeptDiffs(baseline: Scenario, target: Scenario, thresholds?: HealthThresholds): DeptDiff[] {
+function alignDepartments(baseline: Scenario, target: Scenario) {
   const baseDepts = flattenDepartments(baseline.departments);
   const tgtDepts = flattenDepartments(target.departments);
-  const baseDeptById = new Map(baseDepts.map((d) => [d.id, d]));
-  const tgtDeptById = new Map(tgtDepts.map((d) => [d.id, d]));
+  const byId = new Map(tgtDepts.map(d => [d.id, d]));
+  const matches = new Map<string, Department>();
+  const used = new Set<string>();
+  for (const b of baseDepts) {
+    const t = byId.get(b.id);
+    if (t) { matches.set(b.id, t); used.add(t.id); }
+  }
+
+  function uniqueSiblings(nodes: Department[]) {
+    const unique = new Map<string, Department | null>();
+    for (const d of nodes) {
+      const key = `${d.level}:${d.name}`;
+      unique.set(key, unique.has(key) ? null : d);
+    }
+    return unique;
+  }
+  function matchSiblings(base: Department[], tgt: Department[]) {
+    if (!base.length || !tgt.length) return;
+    const candidates = uniqueSiblings(tgt);
+    for (const [key, b] of uniqueSiblings(base)) {
+      const t = candidates.get(key);
+      if (!b || !t || matches.has(b.id) || used.has(t.id)) continue;
+      matches.set(b.id, t);
+      used.add(t.id);
+    }
+  }
+  matchSiblings(baseline.departments, target.departments);
+  // flattenDepartments 按父节点在前的顺序遍历。稳定 ID 命中的节点即使改挂，也能继续对齐其子节点。
+  for (const b of baseDepts) {
+    const t = matches.get(b.id);
+    if (t) matchSiblings(b.children, t.children);
+  }
+
+  function same(baseId?: string, tgtId?: string) {
+    return baseId === tgtId || (baseId !== undefined && tgtId !== undefined && matches.get(baseId)?.id === tgtId);
+  }
+  return { baseDepts, tgtDepts, matches, used, same };
+}
+
+export function computeDeptDiffs(baseline: Scenario, target: Scenario, thresholds?: HealthThresholds,
+  alignment = alignDepartments(baseline, target)): DeptDiff[] {
+  const { baseDepts, tgtDepts, matches, used, same } = alignment;
   const baseRows = new Map(computeL3(baseline.departments, baseline.levelConfigs, thresholds).map((r) => [r.deptId, r]));
   const tgtRows = new Map(computeL3(target.departments, target.levelConfigs, thresholds).map((r) => [r.deptId, r]));
-
-  interface Pair {
-    base?: Department;
-    tgt?: Department;
-  }
-  const pairs: Pair[] = [];
-  const usedTgt = new Set<string>();
-  for (const b of baseDepts) {
-    let t = tgtDeptById.get(b.id);
-    if (!t) {
-      // 兜底：同名且唯一、且其 id 未与任何基线部门成对的目标部门
-      const candidates = tgtDepts.filter(
-        (x) => x.name === b.name && !usedTgt.has(x.id) && !baseDeptById.has(x.id),
-      );
-      if (candidates.length === 1) t = candidates[0];
-    }
-    if (t) usedTgt.add(t.id);
-    pairs.push({ base: b, tgt: t });
-  }
+  const rows = baseDepts.map(b => {
+    const t = matches.get(b.id);
+    return buildDeptDiff(b, t, baseRows, tgtRows, !same(b.parentId, t?.parentId));
+  });
   for (const t of tgtDepts) {
-    if (!usedTgt.has(t.id)) pairs.push({ tgt: t });
+    if (!used.has(t.id)) rows.push(buildDeptDiff(undefined, t, baseRows, tgtRows, false));
   }
-
-  return pairs.map((p) => buildDeptDiff(p.base, p.tgt, baseRows, tgtRows));
+  return rows;
 }
 
 /** —— —— L3：人员调动清单 —— —— */
@@ -395,15 +462,17 @@ export function computeDeptDiffs(baseline: Scenario, target: Scenario, threshold
 /**
  * 人员调动清单：以「基线员工全集 vs 目标员工全集」按身份 key（工号优先）匹配。
  * - 只在一侧存在 → added / removed；
- * - 两侧存在但所属部门不同 → moved-dept（同时带出新旧部门的负责人名，供 UI 展示汇报线变化）；
- * - 部门相同但该部门负责人变化 → moved-reporting（换汇报线）。
+ * - 两侧存在但所属部门不同 → moved-dept（同时带出新旧有效上级，供 UI 展示汇报线变化）；
+ * - 部门相同但有效上级变化，任一侧汇报关系异常时不判为变更 → moved-reporting（换汇报线）。
  * 未入架构员工（flat 列表有、树内无）按「无部门」参与匹配，不重复、不遗漏。
  */
-export function computePersonnelChanges(baseline: Scenario, target: Scenario): PersonnelChange[] {
-  const baseEmps = employeeUniverse(baseline);
-  const tgtEmps = employeeUniverse(target);
-  const basePs = employeePlacements(baseline);
-  const tgtPs = employeePlacements(target);
+export function computePersonnelChanges(baseline: Scenario, target: Scenario,
+  alignment = alignDepartments(baseline, target)): PersonnelChange[] {
+  const identity = employeeIdentity(baseline, target);
+  const baseEmps = employeeUniverse(baseline, identity);
+  const tgtEmps = employeeUniverse(target, identity);
+  const basePs = employeePlacements(baseline, identity);
+  const tgtPs = employeePlacements(target, identity);
   const changes: PersonnelChange[] = [];
 
   for (const [k, tEmp] of tgtEmps) {
@@ -421,25 +490,30 @@ export function computePersonnelChanges(baseline: Scenario, target: Scenario): P
     }
     const bp = basePs.get(k);
     const tp = tgtPs.get(k);
-    if (bp?.deptId !== tp?.deptId) {
+    if (!alignment.same(bp?.deptId, tp?.deptId)) {
+      const sameName = bp?.deptName === tp?.deptName;
       changes.push({
         employeeId: tEmp.employeeId || bEmp.employeeId || tEmp.id,
         name: tEmp.name || bEmp.name,
         type: 'moved-dept',
-        fromDeptName: bp?.deptName,
-        toDeptName: tp?.deptName,
+        fromDeptName: sameName ? bp?.deptPath : bp?.deptName,
+        toDeptName: sameName ? tp?.deptPath : tp?.deptName,
         fromLeaderName: bp?.leaderName,
         toLeaderName: tp?.leaderName,
         isVirtual: tEmp.isVirtual ?? bEmp.isVirtual,
       });
-    } else if (bp?.deptId && placementLeaderKey(bp) !== placementLeaderKey(tp)) {
+    } else if (bp?.deptId && !bp.invalidReporting && !tp?.invalidReporting && bp.leaderId !== tp?.leaderId) {
+      // 同名且没有可区分的工号时，重新导入生成的记录 ID 不能证明上级发生变更。
+      const sameName = bp.leaderName && bp.leaderName === tp?.leaderName;
+      if (sameName && (!bp.leaderNumber || !tp?.leaderNumber)) continue;
       changes.push({
         employeeId: tEmp.employeeId || bEmp.employeeId || tEmp.id,
         name: tEmp.name || bEmp.name,
         type: 'moved-reporting',
+        fromDeptName: bp.deptName,
         toDeptName: tp?.deptName,
-        fromLeaderName: bp?.leaderName,
-        toLeaderName: tp?.leaderName,
+        fromLeaderName: sameName ? `${bp.leaderName}（${bp.leaderNumber}）` : bp.leaderName,
+        toLeaderName: sameName ? `${tp?.leaderName}（${tp?.leaderNumber}）` : tp?.leaderName,
         isVirtual: tEmp.isVirtual ?? bEmp.isVirtual,
       });
     }
@@ -470,47 +544,29 @@ export function computePersonnelChanges(baseline: Scenario, target: Scenario): P
  * - 缺口成本仅累加根级 L3 的岗位已知小计/未估项，不累加重叠子树行。
  */
 export function computeScenarioTotals(s: Scenario, thresholds?: HealthThresholds): ScenarioTotals {
-  const l1 = computeL1(s.departments, thresholds);
+  const { employees, knownCost, unknownEmployees } = workforceTotals(s.departments, s.levelConfigs);
   const l3 = computeL3(s.departments, s.levelConfigs, thresholds);
-  const l1ById = new Set(l1.map((r) => r.deptId));
+  const rootIds = new Set(s.departments.map((d) => d.id));
   const coverage = headcountCoverage(s.departments);
 
-  let totalHeadcount = 0;
-  let configured = 0;
-  let totalEmployees = 0;
   let knownGapCost = 0;
   let gapCostUnestimatedCount = 0;
-  for (const row of l1) {
-    totalEmployees += row.actual;
-    if (row.headcount !== null) {
-      configured++;
-      totalHeadcount += row.headcount;
-    }
-  }
   for (const row of l3) {
     // Root L3 already includes its entire subtree. Never add descendant rows again.
-    if (!l1ById.has(row.deptId)) continue;
+    if (!rootIds.has(row.deptId)) continue;
     knownGapCost += row.gapCostKnownSubtotal;
     gapCostUnestimatedCount += row.gapCostUnestimatedCount;
   }
   const gapCostIncomplete = gapCostUnestimatedCount > 0;
   const gapCostKnownSubtotal = round1(knownGapCost);
 
-  const seen = new Set<string>();
-  let totalCost = 0;
-  for (const d of flattenDepartments(s.departments)) {
-    for (const e of d.employees) {
-      if (e.isVirtual || seen.has(e.id)) continue;
-      seen.add(e.id);
-      totalCost += employeeMonthlyCost(e, s.levelConfigs);
-    }
-  }
-
   return {
-    totalHeadcount: configured === 0 ? null : totalHeadcount,
-    totalEmployees,
+    totalHeadcount: coverage.headcount,
+    totalEmployees: employees.size,
     totalGap: coverage.headcount === null ? null : round1(coverage.headcount - coverage.actual),
-    totalCost: round1(totalCost),
+    totalCost: unknownEmployees ? null : knownCost,
+    knownCost,
+    unknownEmployees,
     totalGapCost: gapCostIncomplete ? null : gapCostKnownSubtotal,
     gapCostKnownSubtotal,
     gapCostUnestimatedCount,
@@ -520,14 +576,14 @@ export function computeScenarioTotals(s: Scenario, thresholds?: HealthThresholds
 
 /**
  * 缺口与成本 Δ：单侧「编制完全未配置」（totalGap=null）→ 对应 Δ 为 null（不可比）。
- * costDelta 双侧恒可算（0 员工 = 0 成本 = 真实值）。
+ * 只有两侧成本完整才可计算差额，保留显式 0 和空组织的实际零成本。
  */
 export function computeDiffTotals(baseline: Scenario, target: Scenario, thresholds?: HealthThresholds): ScenarioDiffTotals {
   const b = computeScenarioTotals(baseline, thresholds);
   const t = computeScenarioTotals(target, thresholds);
   return {
     headcountDelta: numDelta(b.totalHeadcount, t.totalHeadcount),
-    costDelta: round1(t.totalCost - b.totalCost),
+    costDelta: numDelta(b.totalCost, t.totalCost),
     gapDelta: numDelta(b.totalGap, t.totalGap),
     // 任一侧编制完全未配置，或任一侧缺口成本不完整 → 差额不可比，不把未知当 0。
     gapCostDelta:
@@ -555,6 +611,7 @@ function worstStatus(statuses: (HealthStatus | null)[]): HealthStatus | null {
  * @param thresholds 阈值配置；缺省沿用 getHealthThresholds()（computeL2 的缺省行为）
  */
 export function computeScenarioDiff(baseline: Scenario, target: Scenario, thresholds?: HealthThresholds, businessContext?: BusinessContext): ScenarioDiffResult {
+  const alignment = alignDepartments(baseline, target);
   const metrics = computeMetricDiffs(metricValuesFor(baseline, thresholds, businessContext), metricValuesFor(target, thresholds, businessContext));
   const baselineOverall = worstStatus(metrics.filter((m) => m.includedInOverall !== false).map((m) => m.baselineStatus));
   const targetOverall = worstStatus(metrics.filter((m) => m.includedInOverall !== false).map((m) => m.targetStatus));
@@ -563,8 +620,8 @@ export function computeScenarioDiff(baseline: Scenario, target: Scenario, thresh
     baselineScenarioId: baseline.id,
     targetScenarioId: target.id,
     metrics,
-    departmentDiffs: computeDeptDiffs(baseline, target, thresholds),
-    personnelChanges: computePersonnelChanges(baseline, target),
+    departmentDiffs: computeDeptDiffs(baseline, target, thresholds, alignment),
+    personnelChanges: computePersonnelChanges(baseline, target, alignment),
     totals: computeDiffTotals(baseline, target, thresholds),
     overall: {
       baseline: baselineOverall,

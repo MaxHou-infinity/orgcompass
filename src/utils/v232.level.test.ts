@@ -110,7 +110,7 @@ describe('v2.3.2 P1 职级未在配置中必须可见', () => {
     expect(suggestions[0]).toMatchObject({ id: 'level-unconfigured', severity: 'major' });
     expect(suggestions[0].title).toContain('1 人');
     expect(suggestions[0].detail).toContain('L3.2Acting');
-    expect(suggestions[0].detail).toContain('成本按 0 计');
+    expect(suggestions[0].detail).toContain('成本标记为缺失');
   });
 
   it('经 collectAllSuggestions 汇总（缺省不传配置则跳过，保持既有调用方安全）', () => {

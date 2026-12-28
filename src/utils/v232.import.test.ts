@@ -131,10 +131,10 @@ describe('v2.3.2 ② 部门按「列位置 = 声明层级」建树（留空不�
     expect(前端组.employees.map((e) => e.name)).toEqual(['张三']);
   });
 
-  it('层级断档 + 组织架构模板声明同一部门 → **只有一个**前端组（不再出现重复空部门）', () => {
+  it('员工和模板声明相同的断档路径时只建一个前端组', () => {
     const employees = [emp({ name: '张三', employeeId: 'E001', dept1: '技术部', dept3: '前端组' })];
     const templates: OrgTemplate[] = [
-      { dept1: '技术部', dept2: '研发部', dept3: '前端组', deptLevel: '3' },
+      { dept1: '技术部', dept3: '前端组', deptLevel: '3' },
     ];
     const tree = buildDepartmentTree(employees, templates);
     // 旧实现：员工侧建 '2-前端组'、模板侧建 '3-前端组' → 两个同名节点，一个装人、一个空着

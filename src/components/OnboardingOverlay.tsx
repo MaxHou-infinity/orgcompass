@@ -64,7 +64,7 @@ export function OnboardingOverlay({ open, onClose, onDownloadTemplate, onLoadTem
             v{APP_VERSION} 快速上手
           </div>
           <h2 className="text-2xl font-bold tracking-tight">先用虚构示例看组织</h2>
-          <p className="text-sm text-white/80 mt-1.5">数据只留在这台浏览器，不会上传到服务器。请不要粘贴真实员工名册。</p>
+          <p className="text-sm text-white/80 mt-1.5">数据只留在本机，不会上传到服务器。请不要粘贴真实员工名册。</p>
         </div>
 
         <div className="p-7">
@@ -100,7 +100,7 @@ export function OnboardingOverlay({ open, onClose, onDownloadTemplate, onLoadTem
               className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-white border border-slate-200 text-slate-600 text-sm font-medium hover:bg-slate-50 transition-colors"
             >
               <Download className="w-4 h-4" />
-              下载空白模板
+              下载员工示例表
             </button>
             <button
               onClick={onClose}

@@ -93,6 +93,47 @@ const history: ReturnType<typeof import('../utils/competency').listAssessmentHis
   { dimension: 'business', label: '业务能力', definition: '岗位专业深度', enabled: true, orphan: false, group: 'staff', records: [asm] },
 ];
 
+describe('v2.5.4 批量评估的当前任职口径', () => {
+  const scores: Assessment[] = DEFAULT_COMPETENCY_MODEL.dimensions
+    .filter((dim) => dim.group === 'leadership' && dim.enabled !== false)
+    .map((dim) => ({ ...asm, id: dim.key, dimension: dim.key, scope: 'position', relationId: 'current', score: 4 }));
+  const general: Assessment = {
+    ...asm, id: 'general', dimension: scores[0].dimension, positionId: undefined, scope: 'general', score: 2,
+  };
+  function openBatch(records: Assessment[], relationId = 'current') {
+    const team = [{ ...employees[0], positionId: 'p1' }, employees[1]];
+    render(<BatchAssessmentModal open onClose={vi.fn()} departments={[{ ...depts[0], employees: team }]}
+      allEmployees={team} allPositions={positions} competencyModel={DEFAULT_COMPETENCY_MODEL}
+      competencyContextFor={(e) => ({ currentRelationId: relationId, currentPositionId: e.positionId })}
+      assessments={records} onSave={vi.fn()} onImportExcel={vi.fn()} />);
+  }
+  function prefill() {
+    fireEvent.click(screen.getByRole('button', { name: '从上一轮预填' }));
+    return screen.getAllByRole<HTMLInputElement>('spinbutton').map((el) => el.value);
+  }
+  it('当前岗位完整评分可恢复，人员不再列入只看未评', () => {
+    openBatch(scores);
+    expect(prefill()).toEqual(['4', '4', '4', '4']);
+    fireEvent.click(screen.getByRole('checkbox', { name: '只看未评' }));
+    expect(screen.queryByText('张三')).toBeNull();
+  });
+  it('离岗再回原岗不能继承旧任职评分', () => {
+    openBatch(scores, 'new-relation');
+    expect(prefill()).toEqual(['', '', '', '']);
+    fireEvent.click(screen.getByRole('checkbox', { name: '只看未评' }));
+    expect(screen.getByText('张三')).toBeTruthy();
+  });
+  it('当前岗位评分优先于通用评价', () => {
+    openBatch([general, ...scores]);
+    expect(prefill()).toEqual(['4', '4', '4', '4']);
+  });
+  it('切换到通用评价时预填只读通用分', () => {
+    openBatch([general, ...scores]);
+    fireEvent.click(screen.getByRole('button', { name: '通用评价' }));
+    expect(prefill()).toEqual(['2', '', '', '']);
+  });
+});
+
 describe('v2.2.0 组件交互冒烟', () => {
   it('CompetencyRing 四态渲染正确的 aria-label（形状/图标承载，色盲友好）', () => {
     render(<CompetencyRing status="healthy" score={4} threshold={3} />);
@@ -139,6 +180,7 @@ describe('v2.2.0 组件交互冒烟', () => {
     render(
       <BatchAssessmentModal
         open
+        competencyContextFor={() => ({})}
         onClose={vi.fn()}
         departments={depts}
         allEmployees={employees}

@@ -8,6 +8,7 @@ import {
   computePersonnelChanges,
   computeDiffTotals,
   computeScenarioTotals,
+  summarizeRatingChanges,
 } from './scenarioDiff';
 
 const TH: HealthThresholds = DEFAULT_HEALTH_THRESHOLDS;
@@ -54,6 +55,8 @@ it('场景对比与诊断报告对部分编制和多层成本采用一致汇总'
   }), dept('other', '未配编制', 1, { employees: [employees[2]] })];
   const totals = computeScenarioTotals(scenario('baseline', tree, employees, COST_CONFIGS));
   const report = computeHealthReport(tree, COST_CONFIGS);
+  expect(totals.totalEmployees).toBe(3);
+  expect(totals.totalEmployees).toBe(report.totals.totalEmployees);
   expect(totals.totalGap).toBe(1);
   expect(totals.totalGap).toBe(report.totals.totalGap);
   expect(totals.totalCost).toBe(12);
@@ -87,6 +90,18 @@ describe('computeMetricDiffs（指标差异纯函数）', () => {
     expect(span.comparable).toBe(false);
     expect(span.baselineStatus).toBeNull();
     expect(span.targetStatus).toBeNull();
+  });
+
+  it('样本不足仍可比较数值，不把暂停判读当作改善或持平', () => {
+    const span = metric('span', 5, 'healthy');
+    const pipeline = { ...metric('managerPipeline', 0.75, 'warn'), unit: '人/岗' };
+    const diffs = computeMetricDiffs([span, pipeline], [
+      { ...span, status: 'nodata' },
+      { ...pipeline, value: 0.8, status: 'healthy' },
+    ]);
+    expect(diffs.find((m) => m.key === 'span')).toMatchObject({ comparable: true, delta: 0 });
+    expect(diffs.find((m) => m.key === 'managerPipeline')?.delta).toBe(0.05);
+    expect(summarizeRatingChanges(diffs)).toEqual({ improved: 1, worsened: 0, flatCount: 0, comparable: 1 });
   });
 
   it('缺失 key → 视为不可比；label/unit 取任一侧', () => {
@@ -456,5 +471,85 @@ describe('computeScenarioDiff · 端到端', () => {
     expect(diff.overall.comparable).toBe(true);
     expect(['healthy', 'warn', 'danger']).toContain(diff.overall.baseline);
     expect(['healthy', 'warn', 'danger']).toContain(diff.overall.target);
+  });
+});
+
+describe('跨导入部门、员工与上级对齐', () => {
+  it('同工号换内部 ID，父子节点同时换 ID，仅有效上级变化的 3 人计入调动', () => {
+    const make = (version: string, boss: string) => {
+      const people = ['A', 'B', 'C', 'D', 'E', 'F'].map((id, index) => emp(id, {
+        id: version + id,
+        reportsToEmployeeId: index >= 2 ? version + (id === 'F' ? 'A' : boss) : undefined,
+      }));
+      const child = dept(version + 'c', '产品组', 3, { parentId: version, employees: people });
+      return scenario(version, [dept(version, '总/部', 1, { children: [child] })], people);
+    };
+    const diff = computeScenarioDiff(make('旧', 'A'), make('新', 'B'));
+    expect(diff.departmentDiffs.map(d => d.changeType)).toEqual(['unchanged', 'unchanged']);
+    expect(diff.personnelChanges).toEqual(['C', 'D', 'E'].map(employeeId =>
+      expect.objectContaining({ employeeId, type: 'moved-reporting', fromLeaderName: '员工A', toLeaderName: '员工B' })));
+  });
+
+  it('同名部门只在匹配父路径和声明层级内配对，换到另一父级的同名部门仍属调动', () => {
+    const make = (version: string, move: boolean) => {
+      const roots = ['华北', '华南'].map(region => dept(version + region, region, 1, {
+        children: [2, 3].map(level => dept(version + region + level, '业务组', level, {
+          parentId: version + region,
+          employees: [
+            emp(region + level),
+            ...(region === (move ? '华南' : '华北') && level === 2 ? [emp('调动')] : []),
+          ],
+        })),
+      }));
+      return scenario(version, move ? roots.reverse() : roots, []);
+    };
+    const diff = computeScenarioDiff(make('原', false), make('新', true));
+    expect(diff.departmentDiffs).toHaveLength(6);
+    expect(diff.departmentDiffs.filter(d => d.changeType === 'reparented')).toHaveLength(0);
+    expect(diff.personnelChanges).toMatchObject([{ employeeId: '调动', type: 'moved-dept',
+      fromDeptName: '华北 › 业务组', toDeptName: '华南 › 业务组' }]);
+  });
+
+  it('同父同级重名不能靠先后顺序归并，稳定 ID 优先于同名', () => {
+    const a = scenario('a', [dept('a1', '同名', 1), dept('a2', '同名', 1)], []);
+    const b = scenario('b', [dept('b1', '同名', 1)], []);
+    for (const [from, to] of [[a, b], [b, a]]) {
+      expect(computeDeptDiffs(from, to).filter(row => row.baseline && row.target)).toHaveLength(0);
+    }
+    const c = scenario('c', [dept('a2', '改名', 1)], []);
+    expect(computeDeptDiffs(a, c).map(d => d.changeType)).toEqual(['removed', 'unchanged']);
+  });
+
+  it('同名上级有不同工号时明确列出，没有工号时不凭重导记录 ID 推断换上级', () => {
+    const make = (id: string, employeeId: string) => scenario(id, [dept('部门', '部门', 1, {
+      employees: [emp(id, { name: '同名', employeeId }), emp('下属', { reportsToEmployeeId: id })],
+    })], []);
+    const reports = (a: string, b: string) => computePersonnelChanges(make('旧', a), make('新', b))
+      .filter(x => x.employeeId === '下属');
+    expect(reports('', '')).toEqual([]);
+    expect(reports('A', 'A')).toEqual([]);
+    expect(reports('A', 'B')).toMatchObject([{ type: 'moved-reporting',
+      fromLeaderName: '同名（A）', toLeaderName: '同名（B）' }]);
+  });
+
+  it('相同工号的主岗和兼岗分别比较，不受记录先后顺序影响', () => {
+    const real = emp('A');
+    const other = emp('A', { id: '副本', isVirtual: true, primaryEmployeeId: 'A' });
+    const a = scenario('a', [dept('2', '兼岗', 1, { employees: [other] }), dept('1', '主岗', 1, { employees: [real] })], []);
+    const b = scenario('b', [dept('1', '主岗', 1, { employees: [real] }), dept('3', '兼岗二', 1, { employees: [other] })], []);
+    expect(computePersonnelChanges(a, b)).toMatchObject([{ type: 'moved-dept', employeeId: 'A', isVirtual: true,
+      fromDeptName: '兼岗', toDeptName: '兼岗二' }]);
+  });
+
+  it('冲突工号按各自记录比较，姓名相同但无工号的不同记录不猜为同人', () => {
+    const one = emp('一', { employeeId: 'E' });
+    const two = emp('二', { employeeId: 'E' });
+    const unnamed = (id: string) => emp(id, { employeeId: '', name: '同名' });
+    const a = scenario('a', [dept('1', '部门甲', 1, { employees: [one, two, unnamed('旧')] })], []);
+    const b = scenario('b', [dept('1', '部门甲', 1, { employees: [one] }),
+      dept('2', '部门乙', 1, { employees: [two, unnamed('新')] })], []);
+    expect(computePersonnelChanges(a, b)).toMatchObject([
+      { type: 'moved-dept', name: '员工二' }, { type: 'added', employeeId: '新' }, { type: 'removed', employeeId: '旧' },
+    ]);
   });
 });

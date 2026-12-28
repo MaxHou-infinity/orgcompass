@@ -68,7 +68,7 @@ it('部门建议与报告使用同一职级成本依据，不把已知缺口成�
   const report = computeHealthReport(roots, levels);
   const suggestions = collectAllSuggestions(report, roots, DEFAULT_HEALTH_THRESHOLDS, levels);
   const vacancy = suggestions.find((s) => s.deptId === 'd0' && s.metricKey === 'vacancy');
-  expect(vacancy?.detail).toContain('缺口成本约 2w');
+  expect(vacancy?.detail).toContain('缺口成本约 2 万元/月');
   expect(report.l3.find((row) => row.deptId === 'd0')?.gapCost).toBe(2);
 });
 it('全局覆盖率足够时，也不把局部数据残缺的团队列入合并收益测算', () => {

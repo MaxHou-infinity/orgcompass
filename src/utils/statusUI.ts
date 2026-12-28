@@ -93,11 +93,16 @@ export function isMetricUnconfigured(key: string, succession?: { configured: boo
   return false;
 }
 
-/** 金额格式化（单位 w）：保留 1 位小数；null / 非有限数 → '—'（v2.3.1 Q-06） */
+/** 保持和输入模板、表头相同的金额单位。 */
 export function fmtCost(value: number | null): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
-  const v = Number.isInteger(value) ? String(value) : value.toFixed(1);
-  return `${v}w`;
+  return fmt(value, ' 万元/月');
+}
+
+/** 不完整的月成本不能冒充总额。场景对比、报告、Excel 共用缺失提示。 */
+export function formatMonthlyCostSide({ knownCost, unknownEmployees }: { knownCost: number; unknownEmployees: number }): string {
+  return unknownEmployees > 0
+    ? `已知小计 ${fmtCost(knownCost)}（缺失 ${unknownEmployees} 人）`
+    : fmtCost(knownCost);
 }
 
 /** 缺口成本汇总展示所需的最小字段（避免与 scenarioDiff 循环依赖） */
@@ -116,7 +121,7 @@ export function formatGapCostSide(totals: GapCostSideView): string {
   if (!totals.gapCostIncomplete) return fmtCost(totals.totalGapCost);
   const n = totals.gapCostUnestimatedCount;
   if (totals.gapCostKnownSubtotal === 0) {
-    return `0w（已知小计，${n} 项未估）`;
+    return `0 万元/月（已知小计，${n} 项未估）`;
   }
   return `${fmtCost(totals.gapCostKnownSubtotal)}（已知小计，另有 ${n} 项无法估算）`;
 }
@@ -124,5 +129,5 @@ export function formatGapCostSide(totals: GapCostSideView): string {
 /** 缺口成本差额：null → 沿用既有「无数据/不可比」文案。 */
 export function formatGapCostDelta(delta: number | null): string {
   if (delta === null) return '无数据/不可比';
-  return `Δ ${delta > 0 ? '+' : ''}${delta}w`;
+  return `Δ ${delta > 0 ? '+' : ''}${fmtCost(delta)}`;
 }

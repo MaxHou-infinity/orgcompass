@@ -27,25 +27,39 @@ from typing import Any, Callable
 
 BASE_URL = os.environ.get("ORGCOMPASS_URL", "http://localhost:5173/")
 
-# 真实数据种子（35 人 / 6 级 / 15 个岗位；含跨部门同名岗位与一个未配置职级）
-SEED_FILE = os.environ.get("ORGCOMPASS_SEED", "/tmp/v232-project.json")
+# 默认只用内置虚构组织。可显式传入其他合成项目，文件缺失或损坏时立即报错。
+SEED_FILE = os.environ.get("ORGCOMPASS_SEED")
 
 
 class Failure(AssertionError):
     """断言失败（与脚本自身错误区分开，便于报错分类）。"""
 
 
-def load_seed() -> str:
-    """读取 .orgproj 种子；缺失时回退到空工作区，保证脚本仍可运行。"""
-    try:
+def load_seed(browser: Any) -> str:
+    """通过运行中的 Vite 读取项目自身的建树和序列化逻辑，不依赖外部名册。"""
+    if SEED_FILE:
         with open(SEED_FILE, encoding="utf-8") as f:
             raw = f.read()
         json.loads(raw)  # 提前校验，避免把坏文件塞进 localStorage 后误判成产品 bug
         return raw
-    except Exception:  # noqa: BLE001
-        return json.dumps({"version": 4, "name": "空工作区", "currentScenarioId": "s1", "scenarios": [
-            {"id": "s1", "name": "基线", "departments": [], "allEmployeesFlat": [], "assessments": [],
-             "positionAssignments": [], "competencyModel": {"dimensions": []}}]})
+    page = browser.new_page()
+    try:
+        page.goto(BASE_URL)
+        return page.evaluate("""async () => {
+          const { findIndustryTemplate, loadIndustryTemplate } = await import('/src/utils/industryTemplates.ts');
+          const { createProject, serializeProject } = await import('/src/utils/project.ts');
+          const { seedLegacyAssignments } = await import('/src/utils/placement.ts');
+          const project = createProject('制造业回归测试');
+          const data = loadIndustryTemplate(findIndustryTemplate('manufacturing'));
+          const scenario = project.scenarios[0];
+          Object.assign(scenario, data);
+          scenario.positionAssignments = seedLegacyAssignments(
+            data.allEmployeesFlat, data.departments, [], scenario.createdAt
+          );
+          return serializeProject(project);
+        }""")
+    finally:
+        page.close()
 
 
 def require_server() -> None:
@@ -73,7 +87,7 @@ class App:
         # 必须**双重编码**：先确保是字符串，再 json.dumps 一次，嵌进 JS 才是字符串字面量。
         # 踩过的坑：直接把 dict 的 json.dumps 结果写进 setItem(...) 会变成 JS 对象字面量，
         # localStorage 收到的是 "[object Object]" → 应用如实报"自动保存内容无法读取"。
-        raw = seed if seed is not None else load_seed()
+        raw = seed if seed is not None else load_seed(browser)
         if not isinstance(raw, str):
             raw = json.dumps(raw)
         seed_json = json.dumps(raw)

@@ -238,6 +238,7 @@ describe('v2.3.1 Q-24：批量评估范围筛选不得逐人调用 isManager', (
     render(
       <BatchAssessmentModal
         open
+        competencyContextFor={() => ({})}
         onClose={() => {}}
         departments={[dept]}
         allEmployees={employees}
